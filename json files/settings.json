@@ -1,4 +1,6 @@
 {
+    "github.copilot.chat.localIndex.enabled": true,
+    "chat.sessionSync.enabled": true,
     "security.workspace.trust.untrustedFiles": "open",
     "python.defaultInterpreterPath": "d:\\Programs\\Python\\python.exe",
     "editor.largeFileOptimizations": false,
@@ -32,5 +34,21 @@
         }
     },
     "powershell.integratedConsole.showOnStartup": false,
-    "powershell.startAutomatically": false
+    "powershell.startAutomatically": false,
+    "chat.tools.terminal.autoApprove": {
+        "git clone": true,
+        "/^& 'D:\\\\Programs\\\\MinGit\\\\bin\\\\git\\.exe' clone --filter=blob:none --single-branch https://github\\.com/nodejs/node\\.git D:\\\\dev\\\\node-src$/": true
+    },
+    "github.copilot.nextEditSuggestions.eagerness": "auto",
+    "workbench.settings.applyToAllProfiles": [
+        "chat.sessionSync.enabled",
+        "github.copilot.chat.localIndex.enabled"
+    ],
+    "github.copilot.chat.localIndex.enabled": true,
+    "chat.sessionSync.enabled": true,
+    "github.copilot.enable": {
+        "plaintext": true
+    },
+    "chat.agentHost.copilot.policyHelper": {},
+    "chat.tips.enabled": false
 }
