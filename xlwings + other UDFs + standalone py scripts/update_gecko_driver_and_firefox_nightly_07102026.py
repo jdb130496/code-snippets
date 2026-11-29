@@ -367,7 +367,7 @@ def main():
             if answer != "y":
                 sys.exit(1)
 
-        warp_connect()
+        #warp_connect()
         try:
             zip_path = download_file(url, filename)
             extract(zip_path)
@@ -379,7 +379,7 @@ def main():
             create_start_menu_shortcut()
             print(f"\nFirefox Nightly updated to {latest_version} (build {latest_build_id})")
         finally:
-            warp_disconnect()
+            #warp_disconnect()
             if os.path.exists(DOWNLOAD_DIR):
                 shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
                 print("Cleaned up temp download folder.")

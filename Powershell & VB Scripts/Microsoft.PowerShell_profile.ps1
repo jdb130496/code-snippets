@@ -2736,6 +2736,155 @@ function Update-RgaWin {
     }
 }
 
+function Update-GitDeltaWin {
+    $repoPath = "D:\dev\delta"
+    $repoUrl  = "https://github.com/dandavison/delta"
+
+    # Clone if not present, otherwise pull
+    if (-not (Test-Path "$repoPath\.git")) {
+        Write-Host "-> Cloning git-delta..." -ForegroundColor Cyan
+        git clone $repoUrl $repoPath
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ git clone failed" -ForegroundColor Red
+            return
+        }
+    } else {
+        Write-Host "-> Repo already exists, pulling latest..." -ForegroundColor Cyan
+        Set-Location $repoPath
+        git pull
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ git pull failed" -ForegroundColor Red
+            return
+        }
+    }
+
+    Set-Location $repoPath
+
+    # Only run submodule update if .gitmodules exists
+    if (Test-Path "$repoPath\.gitmodules") {
+        git submodule update --init --recursive
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "⚠ submodule update failed (non-fatal)" -ForegroundColor Yellow
+        }
+    } else {
+        Write-Host "-> No submodules, skipping." -ForegroundColor Gray
+    }
+    
+    # Patch Cargo.toml to remove redundant homepage field
+    $cargoToml = "$repoPath\Cargo.toml"
+    $tomlContent = Get-Content $cargoToml -Raw
+    if ($tomlContent -match 'homepage\s*=\s*"[^"]*"') {
+        $tomlContent = $tomlContent -replace '\nhomepage\s*=\s*"[^"]*"', ''
+        [System.IO.File]::WriteAllText($cargoToml, $tomlContent, [System.Text.Encoding]::UTF8)
+        Write-Host "✓ Patched Cargo.toml: removed redundant homepage field" -ForegroundColor Green
+    } else {
+        Write-Host "✓ Cargo.toml already clean" -ForegroundColor Cyan
+    }
+    
+        # Patch Cargo.toml to remove unused xdg dependency (Windows-only build)
+    $tomlContent = Get-Content $cargoToml -Raw
+    if ($tomlContent -match 'xdg\s*=\s*"[^"]*"') {
+        $tomlContent = $tomlContent -replace '\nxdg\s*=\s*"[^"]*"', ''
+        [System.IO.File]::WriteAllText($cargoToml, $tomlContent, [System.Text.Encoding]::UTF8)
+        Write-Host "✓ Patched Cargo.toml: removed unused xdg dependency" -ForegroundColor Green
+    } else {
+        Write-Host "✓ Cargo.toml: xdg already removed" -ForegroundColor Cyan
+    }
+    
+    # Ensure .cargo\config.toml has lld-link as linker (re-applied after every pull)
+    $cargoConfig = "$repoPath\.cargo\config.toml"
+    if (Test-Path $cargoConfig) {
+        $configContent = Get-Content $cargoConfig -Raw
+        if ($configContent -notmatch 'lld-link') {
+            $old = '[target.x86_64-pc-windows-msvc]'
+            $new = '[target.x86_64-pc-windows-msvc]
+linker = "D:\\Programs\\clang\\bin\\lld-link.exe"'
+            $configContent = $configContent.Replace($old, $new)
+            [System.IO.File]::WriteAllText($cargoConfig, $configContent, [System.Text.Encoding]::UTF8)
+            Write-Host "✓ Patched .cargo\config.toml with lld-link" -ForegroundColor Green
+        } else {
+            Write-Host "✓ .cargo\config.toml already has lld-link" -ForegroundColor Cyan
+        }
+    } else {
+        # Create minimal config.toml if upstream doesn't ship one
+        $dir = "$repoPath\.cargo"
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
+        @"
+[target.x86_64-pc-windows-msvc]
+linker = "D:\\Programs\\clang\\bin\\lld-link.exe"
+rustflags = ["-C", "target-feature=+crt-static"]
+"@ | Set-Content $cargoConfig -Encoding UTF8
+        Write-Host "✓ Created .cargo\config.toml with lld-link" -ForegroundColor Green
+    }
+
+    # Snapshot env
+    $savedPath       = $env:PATH
+    $savedCC         = $env:CC
+    $savedCXX        = $env:CXX
+    $savedINCLUDE    = $env:INCLUDE
+    $savedLIB        = $env:LIB
+    $savedCMakeC     = $env:CMAKE_C_COMPILER
+    $savedCMakeCX    = $env:CMAKE_CXX_COMPILER
+    $savedCMakeG     = $env:CMAKE_GENERATOR
+    $savedCMakeMk    = $env:CMAKE_MAKE_PROGRAM
+    $savedCMakeLn    = $env:CMAKE_LINKER
+    $savedWinSDKVer  = $env:WindowsSDKVersion
+    $savedWinSDKDir  = $env:WindowsSDKDir
+    $savedCargoHome  = $env:CARGO_HOME
+    $savedRustupHome = $env:RUSTUP_HOME
+
+    use-clang-win
+
+    $env:CARGO_HOME  = "D:\Programs\cargo"
+    $env:RUSTUP_HOME = "D:\Programs\rustup"
+
+    # Clean previous artifacts
+    cargo clean
+
+    cargo build --release
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "✗ cargo build failed" -ForegroundColor Red
+    }
+
+    # Restore env
+    $env:PATH               = $savedPath
+    $env:INCLUDE            = $savedINCLUDE
+    $env:LIB                = $savedLIB
+    $env:CMAKE_GENERATOR    = $savedCMakeG
+    $env:CMAKE_MAKE_PROGRAM = $savedCMakeMk
+    if ($savedCC)         { $env:CC                  = $savedCC         } else { Remove-Item Env:\CC                  -ErrorAction SilentlyContinue }
+    if ($savedCXX)        { $env:CXX                 = $savedCXX        } else { Remove-Item Env:\CXX                 -ErrorAction SilentlyContinue }
+    if ($savedCMakeC)     { $env:CMAKE_C_COMPILER    = $savedCMakeC     } else { Remove-Item Env:\CMAKE_C_COMPILER    -ErrorAction SilentlyContinue }
+    if ($savedCMakeCX)    { $env:CMAKE_CXX_COMPILER  = $savedCMakeCX    } else { Remove-Item Env:\CMAKE_CXX_COMPILER  -ErrorAction SilentlyContinue }
+    if ($savedCMakeLn)    { $env:CMAKE_LINKER        = $savedCMakeLn    } else { Remove-Item Env:\CMAKE_LINKER        -ErrorAction SilentlyContinue }
+    if ($savedWinSDKVer)  { $env:WindowsSDKVersion   = $savedWinSDKVer  } else { Remove-Item Env:\WindowsSDKVersion   -ErrorAction SilentlyContinue }
+    if ($savedWinSDKDir)  { $env:WindowsSDKDir       = $savedWinSDKDir  } else { Remove-Item Env:\WindowsSDKDir       -ErrorAction SilentlyContinue }
+    if ($savedCargoHome)  { $env:CARGO_HOME          = $savedCargoHome  } else { Remove-Item Env:\CARGO_HOME          -ErrorAction SilentlyContinue }
+    if ($savedRustupHome) { $env:RUSTUP_HOME         = $savedRustupHome } else { Remove-Item Env:\RUSTUP_HOME         -ErrorAction SilentlyContinue }
+
+    Set-Location D:\
+
+    # Confirm binary is fresh and install system-wide
+    $delta  = "$repoPath\target\release\delta.exe"
+    $dest   = "D:\Programs\cargo\bin\delta.exe"
+    $cutoff = (Get-Date).AddMinutes(-5)
+
+    if ((Test-Path $delta) -and ((Get-Item $delta).LastWriteTime -gt $cutoff)) {
+        Write-Host "✓ delta built: $delta" -ForegroundColor Green
+
+        Copy-Item $delta $dest -Force
+        if (Test-Path $dest) {
+            Write-Host "✓ Installed to: $dest" -ForegroundColor Green
+        } else {
+            Write-Host "✗ Failed to copy to $dest" -ForegroundColor Red
+        }
+
+        & $dest --version
+    } else {
+        Write-Host "✗ Build failed — delta.exe not found or not updated" -ForegroundColor Red
+    }
+}
+
 #====================================================
 # Building PCRE2 C static lnd dll lib from source (clang-win)
 # Output: D:\Programs\pcre2-clang-win\lib\pcre2-8-static.lib
@@ -3023,6 +3172,7 @@ function Update-Pcre2 {
 # Bootstrap: D:\Programs\go-bootstrap-extract\go
 # Output: D:\Programs\go
 #======================================================
+
 function Update-WinGo {
     param(
         [string]$Tag = "go1.23.4",
@@ -3053,7 +3203,13 @@ function Update-WinGo {
         if ($Latest) {
             $Tag = git -C $srcDir tag -l "go*" |
                    Where-Object { $_ -match '^go\d+\.\d+(\.\d+)?$' } |
-                   Sort-Object { [version]($_ -replace '^go','') } |
+                   Sort-Object {
+                       $parts = ($_ -replace '^go','') -split '\.'
+                       $major = [int]$parts[0]
+                       $minor = [int]$parts[1]
+                       $patch = if ($parts.Count -ge 3) { [int]$parts[2] } else { 0 }
+                       "{0:D6}{1:D6}{2:D6}" -f $major, $minor, $patch
+                   } |
                    Select-Object -Last 1
             Write-Host "  Latest stable tag: $Tag" -ForegroundColor Cyan
         }
@@ -3065,9 +3221,41 @@ function Update-WinGo {
         # ── 3. Bootstrap check ───────────────────────────────────────────
         if (-not (Test-Path "$bootstrapDir\bin\go.exe")) {
             Write-Host "✗ Bootstrap Go not found at $bootstrapDir" -ForegroundColor Red
-            Write-Host "  Invoke-WebRequest https://go.dev/dl/go1.22.10.windows-amd64.zip -OutFile D:\dev\go-bootstrap.zip" -ForegroundColor Yellow
+            Write-Host "  Invoke-WebRequest https://go.dev/dl/go1.24.6.windows-amd64.zip -OutFile D:\dev\go-bootstrap.zip" -ForegroundColor Yellow
             Write-Host "  Expand-Archive D:\dev\go-bootstrap.zip -DestinationPath D:\Programs\go-bootstrap-extract" -ForegroundColor Yellow
             return
+        }
+
+        # ── 3b. Bootstrap version check ──────────────────────────────────
+        $bootstrapVersion = & "$bootstrapDir\bin\go.exe" version
+        if ($bootstrapVersion -match 'go(\d+\.\d+(?:\.\d+)?)') {
+            $bvParts = $Matches[1] -split '\.'
+            $bvMajor = [int]$bvParts[0]
+            $bvMinor = [int]$bvParts[1]
+            $bvPatch = if ($bvParts.Count -ge 3) { [int]$bvParts[2] } else { 0 }
+
+            # Read the minimum required version from notgo*.go in cmd/dist
+            $notgoFile = Get-ChildItem "$srcDir\src\cmd\dist" -Filter "notgo*.go" | Select-Object -First 1
+            if ($notgoFile -and $notgoFile.Name -match 'notgo(\d+)(\d{2})(\d*)\.go') {
+                $reqMajor = [int]$Matches[1]
+                $reqMinor = [int]$Matches[2]
+                $reqPatch = if ($Matches[3]) { [int]$Matches[3] } else { 0 }
+            } else {
+                # fallback: assume a safe minimum
+                $reqMajor = 1; $reqMinor = 24; $reqPatch = 0
+            }
+
+            $bvTuple  = "{0:D6}{1:D6}{2:D6}" -f $bvMajor, $bvMinor, $bvPatch
+            $reqTuple = "{0:D6}{1:D6}{2:D6}" -f $reqMajor, $reqMinor, $reqPatch
+
+            if ($bvTuple -lt $reqTuple) {
+                Write-Host "✗ Bootstrap Go too old: found go$bvMajor.$bvMinor.$bvPatch, need go$reqMajor.$reqMinor or later" -ForegroundColor Red
+                Write-Host "  Invoke-WebRequest https://go.dev/dl/go$reqMajor.$reqMinor.$reqPatch.windows-amd64.zip -OutFile D:\dev\go-bootstrap.zip" -ForegroundColor Yellow
+                Write-Host "  Expand-Archive D:\dev\go-bootstrap.zip -DestinationPath D:\Programs\go-bootstrap-extract" -ForegroundColor Yellow
+                return
+            }
+
+            Write-Host "  Bootstrap: $bootstrapVersion" -ForegroundColor DarkGray
         }
 
         # ── 4. Build ─────────────────────────────────────────────────────

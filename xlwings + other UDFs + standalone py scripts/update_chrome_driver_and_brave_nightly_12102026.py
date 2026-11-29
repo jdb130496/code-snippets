@@ -398,7 +398,7 @@ def main():
         print(f"\nNew Brave version available: {tag}")
         kill_brave()
         clean_c_drive_brave()   # ← add this
-        warp_connect()                          # ← WARP on, just before download
+        #warp_connect()                          # ← WARP on, just before download
         try:
             zip_path = download_file(url, filename)
             new_ver_folder = get_chromium_version_from_zip(zip_path)
@@ -408,7 +408,7 @@ def main():
             create_start_menu_shortcut()
             print(f"\nBrave updated to {tag}")
         finally:
-            warp_disconnect()                   # ← WARP off, always runs
+            #warp_disconnect()                   # ← WARP off, always runs
             if os.path.exists(DOWNLOAD_DIR):
                 shutil.rmtree(DOWNLOAD_DIR, ignore_errors=True)
                 print("Cleaned up temp download folder.")
