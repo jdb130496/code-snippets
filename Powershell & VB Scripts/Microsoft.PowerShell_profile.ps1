@@ -3292,6 +3292,94 @@ function Update-WinGo {
 }
 
 #====================================================
+# Update-Jom
+# Pulls latest from D:\dev\jom-src and rebuilds
+# with Clang + Ninja + Qt5, installs to D:\Programs\jom
+#====================================================
+
+function Update-Jom {
+    $srcDir     = "D:\dev\jom-src"
+    $buildDir   = "D:\dev\jom-build"
+    $savedLocation = Get-Location
+
+    try {
+        # ── 1. Clone or pull source ──────────────────────────────────────
+        if (Test-Path "$srcDir\.git") {
+            Write-Host "==> Pulling latest jom source..." -ForegroundColor Cyan
+            git -C $srcDir pull --ff-only
+            if ($LASTEXITCODE -ne 0) { Write-Host "✗ git pull failed" -ForegroundColor Red; return }
+        } else {
+            Write-Host "==> Cloning jom source..." -ForegroundColor Cyan
+            git clone https://github.com/qt-labs/jom.git $srcDir
+            if ($LASTEXITCODE -ne 0) { Write-Host "✗ git clone failed" -ForegroundColor Red; return }
+        }
+
+        # ── 2. Prerequisite checks ───────────────────────────────────────
+        $clangCl = "$clangRoot\bin\clang-cl.exe"
+        $qt5Dir  = "D:\Programs\Qt5\5.15.2\msvc2019_64"
+
+        if (-not (Test-Path $clangCl)) {
+            Write-Host "✗ clang-cl not found at $clangCl" -ForegroundColor Red; return
+        }
+        if (-not (Test-Path $qt5Dir)) {
+            Write-Host "✗ Qt5 not found at $qt5Dir" -ForegroundColor Red
+            Write-Host "  pip install aqtinstall" -ForegroundColor Yellow
+            Write-Host "  aqt install-qt windows desktop 5.15.2 win64_msvc2019_64 -O D:\Programs\Qt5" -ForegroundColor Yellow
+            return
+        }
+
+        # ── 3. Clean build dir ───────────────────────────────────────────
+        Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue
+        New-Item -ItemType Directory $buildDir | Out-Null
+        Set-Location $buildDir
+
+        # ── 4. CMake configure (Release) ─────────────────────────────────
+        Write-Host "==> Configuring..." -ForegroundColor Cyan
+        cmake $srcDir -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_C_COMPILER="$clangCl" `
+            -DCMAKE_CXX_COMPILER="$clangCl" `
+            -DCMAKE_PREFIX_PATH="$qt5Dir" `
+            -DCMAKE_INSTALL_PREFIX="$jomRoot"
+        if ($LASTEXITCODE -ne 0) { Write-Host "✗ cmake failed" -ForegroundColor Red; return }
+
+        # ── 4b. Clean old install, build & install ────────────────────────
+        Write-Host "==> Cleaning old install..." -ForegroundColor Cyan
+        Remove-Item "$jomRoot\bin" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item "$jomRoot\*.dll" -Force -ErrorAction SilentlyContinue
+        Remove-Item "$jomRoot\*.bat" -Force -ErrorAction SilentlyContinue
+        
+        # ── 5. Build & install ───────────────────────────────────────────
+        Write-Host "==> Building..." -ForegroundColor Cyan
+        ninja
+        if ($LASTEXITCODE -ne 0) { Write-Host "✗ build failed" -ForegroundColor Red; return }
+
+        Write-Host "==> Installing to $jomRoot..." -ForegroundColor Cyan
+        ninja install
+        if ($LASTEXITCODE -ne 0) { Write-Host "✗ install failed" -ForegroundColor Red; return }
+
+        # ── 6. Flatten bin\ and copy Qt5Core.dll ────────────────────────
+        if (Test-Path "$jomRoot\bin\jom.exe") {
+            Copy-Item "$jomRoot\bin\jom.exe" "$jomRoot\jom.exe" -Force
+            Write-Host "  Flattened bin\jom.exe -> $jomRoot\jom.exe" -ForegroundColor DarkGray
+        }
+        Copy-Item "$qt5Dir\bin\Qt5Core.dll" "$jomRoot\" -Force
+        Write-Host "  Copied Qt5Core.dll -> $jomRoot\" -ForegroundColor DarkGray
+        
+        # ── 7. Verify ────────────────────────────────────────────────────
+        if (Test-Path "$jomRoot\jom.exe") {
+            $ver = (Get-Item "$jomRoot\jom.exe").VersionInfo.FileVersionRaw
+            Write-Host "✓ jom $ver installed to $jomRoot" -ForegroundColor Green
+        } else {
+            Write-Host "✗ jom.exe not found at $jomRoot\jom.exe" -ForegroundColor Red
+        }
+
+    } finally {
+        Set-Location $savedLocation
+    }
+}
+
+#====================================================
 # Set-VSCodeRgWire
 # Replaces VSCode Insiders' bundled rg.exe with the
 # custom build at D:\Programs\cargo\bin\rg.exe
