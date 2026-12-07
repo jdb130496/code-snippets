@@ -5,6 +5,8 @@
 # 1. Set PATH correctly per toolchain switch (use-msvc, use-gcc, etc.)
 # 2. Create explicit aliases so you can call ANY compiler anytime
 #    Example: clang-msys, gcc-msys, cl-msvc, clang-win, etc.
+# Git source checkouts live at F:\git-sources (moved from D:\dev).
+# D:\dev\msvc is the MSVC/Windows Kits install and intentionally stays put.
 $MaximumHistoryCount = 10000
 
 # =====================================================
@@ -35,7 +37,7 @@ $popplerRoot  = "D:\Programs\poppler"
 $pandocRoot   = "D:\Programs\pandoc"
 $libarchiveRoot = "D:\Programs\bsdtar"
 $goRoot = "D:\Programs\go"
-$goPath = "D:\Programs\go\workspace"   # or D:\dev\go-workspace if you prefer src separate
+$goPath = "D:\Programs\go\workspace"   # or F:\git-sources\go-workspace if you prefer src separate
 $vscoderoot = "D:\Programs\vscode"
 
 # =====================================================
@@ -59,6 +61,8 @@ $env:PATH = @(
     $nasmRoot
     "$cargoRoot\bin"
     "$mingitRoot\cmd"
+    "$mingitRoot\bin"                  # git DLLs (libiconv, libpcre2, zlib, etc.)
+    "$mingitRoot\libexec\git-core"     # transport helpers: git-remote-https, git-remote-ftp, etc.
 ) -join ";"
 
 # =====================================================
@@ -81,6 +85,15 @@ if (Test-Path $_certCacheFile) {
 if ($_certBundle -and (Test-Path $_certBundle)) {
     $env:GIT_SSL_CAINFO = $_certBundle
 }
+
+# =====================================================
+# Git exec-path and template dir — point explicitly to
+# MinGit install so git-remote-https and friends are
+# always found, regardless of what .gitconfig says.
+# (Fixes: "git: 'remote-https' is not a git command")
+# =====================================================
+$env:GIT_EXEC_PATH    = "$mingitRoot\libexec\git-core"
+$env:GIT_TEMPLATE_DIR = "$mingitRoot\share\git-core\templates"
 
 # =====================================================
 # Rustup mirror - auto-select based on WARP state
@@ -159,7 +172,7 @@ function Update-WinNinja {
     try {
         use-clang-win
 
-        $ninjaRepo = "$env:USERPROFILE\dev\ninja-src"
+        $ninjaRepo = "F:\git-sources\ninja-src"
 
         if (Test-Path "$ninjaRepo\.git") {
             Write-Host "==> Updating ninja source..." -ForegroundColor Cyan
@@ -242,13 +255,24 @@ function Update-WinMeson {
         $certBundle = & "$pythonRoot\python.exe" -c "import certifi; print(certifi.where())" 2>$null
         if ($certBundle -and (Test-Path $certBundle)) { $env:GIT_SSL_CAINFO = $certBundle }
 
-        Set-Location D:\dev\meson-src
-        git pull
+        $mesonSrc = "F:\git-sources\meson-src"
+        if (Test-Path "$mesonSrc\.git") {
+            Write-Host "==> Updating meson source..." -ForegroundColor Cyan
+            git -C $mesonSrc pull
+        } else {
+            if (Test-Path $mesonSrc) {
+                Write-Host "==> Removing incomplete meson source directory..." -ForegroundColor Yellow
+                Remove-Item $mesonSrc -Recurse -Force
+            }
+            Write-Host "==> Cloning meson source..." -ForegroundColor Cyan
+            git clone https://github.com/mesonbuild/meson.git $mesonSrc
+        }
         if ($LASTEXITCODE -ne 0) {
-            Write-Warning "git pull failed (exit $LASTEXITCODE) — meson.pyz will NOT be updated"
+            Write-Warning "git pull/clone failed (exit $LASTEXITCODE) — meson.pyz will NOT be updated"
             Set-Location D:\
             return
         }
+        Set-Location $mesonSrc
         & "$pythonRoot\python.exe" packaging\create_zipapp.py --outfile "$mesonRoot\meson.pyz" --compress
         if ($LASTEXITCODE -ne 0) {
             Write-Warning "create_zipapp.py failed — meson.pyz NOT updated"
@@ -311,7 +335,7 @@ sys.exit(result.returncode)
 
 # =====================================================
 # Added: Update-WinCmake function to build cmake from source via clang-win
-# Added: cmake-src expected at D:\dev\cmake-src (git clone https://gitlab.kitware.com/cmake/cmake)
+# Added: cmake-src expected at F:\git-sources\cmake-src (git clone https://gitlab.kitware.com/cmake/cmake)
 # Changed: cmake --install targets $cmakeRoot (D:\Programs\cmake) — overwrites in place
 # =====================================================
 
@@ -353,23 +377,23 @@ function Update-WinCmake {
     $savedCMakeMk = $env:CMAKE_MAKE_PROGRAM
 
     try {
-        if (-not (Test-Path D:\dev\cmake-src)) {
+        if (-not (Test-Path F:\git-sources\cmake-src)) {
             Write-Host "  No existing repo found — cloning fresh..." -ForegroundColor Cyan
-            git clone https://gitlab.kitware.com/cmake/cmake D:\dev\cmake-src
+            git clone https://gitlab.kitware.com/cmake/cmake F:\git-sources\cmake-src
         } else {
-            $isValidRepo = & git -C D:\dev\cmake-src rev-parse --git-dir 2>&1
+            $isValidRepo = & git -C F:\git-sources\cmake-src rev-parse --git-dir 2>&1
             if ($LASTEXITCODE -ne 0) {
                 Write-Host "  Incomplete clone detected — removing and re-cloning..." -ForegroundColor Yellow
-                Remove-Item D:\dev\cmake-src -Recurse -Force
-                git clone https://gitlab.kitware.com/cmake/cmake D:\dev\cmake-src
+                Remove-Item F:\git-sources\cmake-src -Recurse -Force
+                git clone https://gitlab.kitware.com/cmake/cmake F:\git-sources\cmake-src
             } else {
                 Write-Host "  Existing repo found — pulling latest..." -ForegroundColor Cyan
-                git -C D:\dev\cmake-src pull
+                git -C F:\git-sources\cmake-src pull
             }
         }
 
         use-clang-win
-        Set-Location D:\dev\cmake-src
+        Set-Location F:\git-sources\cmake-src
 
         cmake -B build -G Ninja `
           -DCMAKE_BUILD_TYPE=Release `
@@ -458,8 +482,10 @@ function Update-WinGit {
 }
 
 function Update-WinGit-Msys {
-    $log      = "D:\dev\build-git.log"
-    $stageDir = "D:\dev\git-stage"
+    # NOTE: source tree moved to F:\git-sources — build-git.sh must now live at
+    #       F:\git-sources\build-git.sh and stage into F:\git-sources\git-stage.
+    $log      = "F:\git-sources\build-git.log"
+    $stageDir = "F:\git-sources\git-stage"
 
     Write-Host "Building git via MSYS2 ucrt64 (clang)..." -ForegroundColor Cyan
 
@@ -499,7 +525,7 @@ function Update-WinGit-Msys {
     Write-Host "  Running build-git.sh..." -ForegroundColor Cyan
     & "$msys64Root\usr\bin\env.exe" MSYSTEM=UCRT64 MSYS2_PATH_TYPE=minimal `
         "$msys64Root\usr\bin\bash.exe" -c `
-        "unset MAKEFLAGS MFLAGS MAKELEVEL CARGO_MAKEFLAGS; source /etc/profile; exec bash /d/dev/build-git.sh" `
+        "unset MAKEFLAGS MFLAGS MAKELEVEL CARGO_MAKEFLAGS; source /etc/profile; exec bash /f/git-sources/build-git.sh" `
         2>&1 | Tee-Object -FilePath $log
     $buildExit = $LASTEXITCODE
 
@@ -541,7 +567,7 @@ function Update-WinGit-Msys {
         Write-Host "  Discovering import-table DLLs via ldd..." -ForegroundColor Cyan
         $lddLines = & "$msys64Root\usr\bin\env.exe" MSYSTEM=UCRT64 `
             "$msys64Root\usr\bin\bash.exe" -c `
-            'export PATH=/ucrt64/bin:$PATH; find /d/dev/git-stage -name "*.exe" -print0 | xargs -0 ldd 2>/dev/null | awk ''/\/ucrt64\//{print $3}'' | sort -u'
+            'export PATH=/ucrt64/bin:$PATH; find /f/git-sources/git-stage -name "*.exe" -print0 | xargs -0 ldd 2>/dev/null | awk ''/\/ucrt64\//{print $3}'' | sort -u'
 
         foreach ($msysPath in ($lddLines -split "`n" | Where-Object { $_ -match '\.dll$' })) {
             $dllNames.Add((Split-Path $msysPath.Trim() -Leaf)) | Out-Null
@@ -600,7 +626,7 @@ function Update-WinGit-Msys {
         }
         $builtCommit = & "$msys64Root\usr\bin\env.exe" MSYSTEM=UCRT64 `
         "$msys64Root\usr\bin\bash.exe" -c `
-            "git -C /d/dev/git-src rev-parse --short HEAD 2>/dev/null" `
+            "git -C /f/git-sources/git-src rev-parse --short HEAD 2>/dev/null" `
             2>$null | Select-Object -Last 1
         Write-Host "✓ Git built and installed to $mingitRoot" -ForegroundColor Green
         Write-Host "  Version:  $builtVersion ($builtCommit)" -ForegroundColor Green
@@ -664,23 +690,23 @@ function Update-WinNasm-Clang {
     $savedCMakeLn = $env:CMAKE_LINKER
 
     try {
-        if (-not (Test-Path D:\dev\nasm-src)) {
-            git clone https://github.com/netwide-assembler/nasm D:\dev\nasm-src
+        if (-not (Test-Path F:\git-sources\nasm-src)) {
+            git clone https://github.com/netwide-assembler/nasm F:\git-sources\nasm-src
         }
 
         if ($nasmMode -eq "stable") {
-            git -C D:\dev\nasm-src fetch origin
-            git -C D:\dev\nasm-src fetch --tags
-            git -C D:\dev\nasm-src reset --hard
-            git -C D:\dev\nasm-src checkout 4a56d66
-            git -C D:\dev\nasm-src clean -fdx
+            git -C F:\git-sources\nasm-src fetch origin
+            git -C F:\git-sources\nasm-src fetch --tags
+            git -C F:\git-sources\nasm-src reset --hard
+            git -C F:\git-sources\nasm-src checkout 4a56d66
+            git -C F:\git-sources\nasm-src clean -fdx
         } else {
-            git -C D:\dev\nasm-src fetch origin
-            git -C D:\dev\nasm-src fetch --tags
-            git -C D:\dev\nasm-src reset --hard origin/master
-            git -C D:\dev\nasm-src clean -fdx
+            git -C F:\git-sources\nasm-src fetch origin
+            git -C F:\git-sources\nasm-src fetch --tags
+            git -C F:\git-sources\nasm-src reset --hard origin/master
+            git -C F:\git-sources\nasm-src clean -fdx
 
-            $msvcH = "D:\dev\nasm-src\config\msvc.h"
+            $msvcH = "F:\git-sources\nasm-src\config\msvc.h"
             if (Test-Path $msvcH) {
                 $found = rg --fixed-strings '# define HAVE__BITSCANREVERSE 1' $msvcH
                 if ($found) {
@@ -706,10 +732,10 @@ function Update-WinNasm-Clang {
             }
         }
 
-        $gitDesc = (git -C D:\dev\nasm-src describe --tags --long --dirty 2>$null)
+        $gitDesc = (git -C F:\git-sources\nasm-src describe --tags --long --dirty 2>$null)
         if ($gitDesc) {
             $verStr  = $gitDesc -replace '^nasm-', ''
-            $verFile = "D:\dev\nasm-src\version"
+            $verFile = "F:\git-sources\nasm-src\version"
             [System.IO.File]::WriteAllText($verFile, "$verStr`n")
             Write-Host "  version file patched: $verStr" -ForegroundColor Cyan
         } else {
@@ -717,7 +743,7 @@ function Update-WinNasm-Clang {
         }
 
         use-clang-win
-        Set-Location D:\dev\nasm-src
+        Set-Location F:\git-sources\nasm-src
 
         nmake-msvc /f Mkfiles\msvc.mak clean
 
@@ -732,8 +758,8 @@ function Update-WinNasm-Clang {
             return
         }
 
-        Copy-Item D:\dev\nasm-src\nasm.exe    D:\Programs\nasm\nasm.exe    -Force
-        Copy-Item D:\dev\nasm-src\ndisasm.exe D:\Programs\nasm\ndisasm.exe -Force
+        Copy-Item F:\git-sources\nasm-src\nasm.exe    D:\Programs\nasm\nasm.exe    -Force
+        Copy-Item F:\git-sources\nasm-src\ndisasm.exe D:\Programs\nasm\ndisasm.exe -Force
         Write-Host "✓ NASM: $(& "$nasmRoot\nasm.exe" --version)" -ForegroundColor Green
 
     } finally {
@@ -771,21 +797,21 @@ function Update-WinNasm-MSVC {
     $savedCMakeLn = $env:CMAKE_LINKER
 
     try {
-        if (-not (Test-Path D:\dev\nasm-src)) {
-            git clone https://github.com/netwide-assembler/nasm D:\dev\nasm-src
+        if (-not (Test-Path F:\git-sources\nasm-src)) {
+            git clone https://github.com/netwide-assembler/nasm F:\git-sources\nasm-src
         }
 
         if ($nasmMode -eq "stable") {
-            git -C D:\dev\nasm-src fetch --tags
-            git -C D:\dev\nasm-src reset --hard
-            git -C D:\dev\nasm-src checkout 720a326 #4a56d66
-            git -C D:\dev\nasm-src clean -fdx
+            git -C F:\git-sources\nasm-src fetch --tags
+            git -C F:\git-sources\nasm-src reset --hard
+            git -C F:\git-sources\nasm-src checkout 720a326 #4a56d66
+            git -C F:\git-sources\nasm-src clean -fdx
         } else {
-            git -C D:\dev\nasm-src fetch --tags
-            git -C D:\dev\nasm-src reset --hard
-            git -C D:\dev\nasm-src checkout master
-            git -C D:\dev\nasm-src pull
-            git -C D:\dev\nasm-src clean -fdx
+            git -C F:\git-sources\nasm-src fetch --tags
+            git -C F:\git-sources\nasm-src reset --hard
+            git -C F:\git-sources\nasm-src checkout master
+            git -C F:\git-sources\nasm-src pull
+            git -C F:\git-sources\nasm-src clean -fdx
         }
 
         # Embed git commit hash into the 'version' plain text file that version.pl reads.
@@ -793,10 +819,10 @@ function Update-WinNasm-MSVC {
         # Patching version.h directly is useless — nmake regenerates it from 'version'.
         # stable produces: "3.02-0-g4a56d66"
         # dev produces:    "3.02-50-gfbdc88565-dirty"
-        $gitDesc = (git -C D:\dev\nasm-src describe --tags --long --dirty 2>$null)
+        $gitDesc = (git -C F:\git-sources\nasm-src describe --tags --long --dirty 2>$null)
         if ($gitDesc) {
             $verStr  = $gitDesc -replace '^nasm-', ''
-            $verFile = "D:\dev\nasm-src\version"
+            $verFile = "F:\git-sources\nasm-src\version"
             [System.IO.File]::WriteAllText($verFile, "$verStr`n")
             Write-Host "  version file patched: $verStr" -ForegroundColor Cyan
         } else {
@@ -804,7 +830,7 @@ function Update-WinNasm-MSVC {
         }
 
         use-msvc
-        Set-Location D:\dev\nasm-src
+        Set-Location F:\git-sources\nasm-src
 
         nmake-msvc /f Mkfiles\msvc.mak clean
 
@@ -817,8 +843,8 @@ function Update-WinNasm-MSVC {
             return
         }
 
-        Copy-Item D:\dev\nasm-src\nasm.exe    D:\Programs\nasm\nasm.exe    -Force
-        Copy-Item D:\dev\nasm-src\ndisasm.exe D:\Programs\nasm\ndisasm.exe -Force
+        Copy-Item F:\git-sources\nasm-src\nasm.exe    D:\Programs\nasm\nasm.exe    -Force
+        Copy-Item F:\git-sources\nasm-src\ndisasm.exe D:\Programs\nasm\ndisasm.exe -Force
         Write-Host "✓ NASM: $(& "$nasmRoot\nasm.exe" --version)" -ForegroundColor Green
 
     } finally {
@@ -853,8 +879,19 @@ function Update-WinOpenSSL-MSVC {
 
     use-msvc
 
-    Set-Location "D:\Downloads\OpenSSL"
-    git pull
+    $opensslSrc = "F:\git-sources\openssl-src"
+    if (Test-Path "$opensslSrc\.git") {
+        Write-Host "==> Updating OpenSSL source..." -ForegroundColor Cyan
+        git -C $opensslSrc pull
+    } else {
+        if (Test-Path $opensslSrc) {
+            Write-Host "==> Removing incomplete OpenSSL source directory..." -ForegroundColor Yellow
+            Remove-Item $opensslSrc -Recurse -Force
+        }
+        Write-Host "==> Cloning OpenSSL source..." -ForegroundColor Cyan
+        git clone https://github.com/openssl/openssl.git $opensslSrc
+    }
+    Set-Location $opensslSrc
     nmake-msvc distclean 2>$null   # suppress errors if no Makefile yet
 
     perl Configure VC-WIN64A no-makedepend `
@@ -919,8 +956,19 @@ function Update-WinOpenSSL-Clang {
         $env:CXX = "$clangRoot\bin\clang-cl.exe"
         $env:LD  = "$clangRoot\bin\lld-link.exe"
 
-        Set-Location "D:\Downloads\OpenSSL"
-        git pull
+        $opensslSrc = "F:\git-sources\openssl-src"
+        if (Test-Path "$opensslSrc\.git") {
+            Write-Host "==> Updating OpenSSL source..." -ForegroundColor Cyan
+            git -C $opensslSrc pull
+        } else {
+            if (Test-Path $opensslSrc) {
+                Write-Host "==> Removing incomplete OpenSSL source directory..." -ForegroundColor Yellow
+                Remove-Item $opensslSrc -Recurse -Force
+            }
+            Write-Host "==> Cloning OpenSSL source..." -ForegroundColor Cyan
+            git clone https://github.com/openssl/openssl.git $opensslSrc
+        }
+        Set-Location $opensslSrc
 
         # distclean unconditionally — nmake tracks timestamps not compiler
         # identity; stale MSVC objects silently prevent recompilation
@@ -935,9 +983,9 @@ function Update-WinOpenSSL-Clang {
             return
         }
         # Replace lib.exe with llvm-lib.exe in generated Makefile
-        (Get-Content "D:\Downloads\OpenSSL\Makefile") `
+        (Get-Content "F:\git-sources\openssl-src\Makefile") `
             -replace '^AR="lib"', "AR=`"$clangRoot\bin\llvm-lib.exe`"" |
-            Set-Content "D:\Downloads\OpenSSL\Makefile"
+            Set-Content "F:\git-sources\openssl-src\Makefile"
 
         $jobs = (Get-CimInstance Win32_ComputerSystem).NumberOfLogicalProcessors
         & "$jomRoot\jom.exe" /J $jobs
@@ -983,7 +1031,7 @@ function Update-WinOpenSSL-Clang {
 #         D:\Programs\bzip2\include\bzlib.h
 #====================================================
 function Update-WinBzip2 {
-    $srcDir  = "D:\dev\bzip2-src"
+    $srcDir  = "F:\git-sources\bzip2-src"
     $instDir = $bzip2Root   # D:\Programs\bzip2
 
     # Git work before toolchain switch
@@ -1120,7 +1168,7 @@ function Update-WinBzip2 {
 #         D:\Programs\zlib\include\zlib.h
 #====================================================
 function Update-WinZlib {
-    $srcDir  = "D:\dev\zlib-src"
+    $srcDir  = "F:\git-sources\zlib-src"
     $instDir = $zlibRoot   # D:\Programs\zlib
 
     # Git work before toolchain switch
@@ -1326,15 +1374,16 @@ function code {
               Where-Object { $_.FullName -like "*ripgrep-universal*" } |
               Select-Object -First 1
     if ($_rgDir) {
-        $_target = (Get-Item $_rgDir.FullName -ErrorAction SilentlyContinue).Target
-        if ($_target -ne "$cargoRoot\bin\rg.exe") {
+        $_vsRg    = $_rgDir.FullName
+        $_cargoRg = "$cargoRoot\bin\rg.exe"
+        $_vsHash    = (Get-FileHash $_vsRg    -Algorithm MD5).Hash
+        $_cargoHash = (Get-FileHash $_cargoRg -Algorithm MD5).Hash
+        if ($_vsHash -ne $_cargoHash) {
             Write-Host "  rg wire-in stale (VSCode updated?) — re-wiring..." -ForegroundColor Yellow
             Set-VSCodeRgWire
         }
     }
-    # Call exe directly — no cmd.exe console spawned, no stray window
-    # --reuse-window: always open in the existing VS Code instance
-    & "$vsCodeRoot\Code - Insiders.exe" --reuse-window @args
+    Start-Process -FilePath "$vsCodeRoot\Code - Insiders.exe" -ArgumentList (@("--reuse-window") + $args)
 }
 
 if ($pythonRoot) {
@@ -1914,8 +1963,8 @@ function Update-RandomgenWin {
     )
 
     $py       = "$pythonRoot\python.exe"
-    $workDir  = "D:\dev\randomgen-src"
-    $buildDir = "D:\dev\randomgen-build"
+    $workDir  = "F:\git-sources\randomgen-src"
+    $buildDir = "F:\git-sources\randomgen-build"
     $logFile  = "D:\temp\randomgen_build.log"
     New-Item -ItemType Directory (Split-Path $logFile) -Force | Out-Null
 
@@ -2338,7 +2387,28 @@ Set-Alias -Name npmupdate -Value Update-GlobalNpm
 
 function Update-PyPcre {
     $originalLocation = Get-Location
-    Set-Location D:\dev\PyPcre
+    $repoDir = "F:\git-sources\PyPcre"
+    
+    # ── Clone if missing, otherwise fetch upstream ──
+    if (-not (Test-Path "$repoDir\.git")) {
+        if (Test-Path $repoDir) {
+            Write-Host "==> Removing incomplete PyPcre directory..." -ForegroundColor Yellow
+            Remove-Item $repoDir -Recurse -Force
+        }
+        Write-Host "==> Cloning PyPcre (your fork)..." -ForegroundColor Cyan
+        git clone https://github.com/jdb130496/PyPcre.git $repoDir
+        if ($LASTEXITCODE -ne 0) { Write-Warning "git clone failed"; return }
+
+        Set-Location $repoDir
+
+        # Add upstream so future runs can fetch it
+        git remote add upstream https://github.com/ModelCloud/PyPcre.git
+        if ($LASTEXITCODE -ne 0) { Write-Warning "git remote add upstream failed"; Set-Location $originalLocation; return }
+
+        Write-Host "  ✓ Cloned and upstream remote added" -ForegroundColor Green
+    } else {
+        Set-Location $repoDir
+    }
 
     # ── Files that are YOURS — never overwritten by upstream ──
     $forkFiles = @(
@@ -2451,21 +2521,31 @@ import os; os.add_dll_directory(r'D:\Programs\pcre2-clang-win\bin')
 #====================================================
 # Build ripgrep from source, linked against custom
 # PCRE2 at D:\Programs\pcre2-clang-win
-# Output: D:\dev\ripgrep\target\release\rg.exe
+# Output: F:\git-sources\ripgrep\target\release\rg.exe
 #          D:\Programs\cargo\bin\rg.exe (system-wide)
 # Requires: Update-Pcre2Win to have run first
 #====================================================
 function Update-RipgrepWin {
     # All git work BEFORE toolchain switch
-    Set-Location D:\dev\ripgrep
-
-    # Discard local patch so git pull doesn't abort
-    # (config.toml is re-patched unconditionally below)
-    git checkout -- .cargo/config.toml 2>$null
-
-    git pull
+    $repoDir = "F:\git-sources\ripgrep"
+    if (Test-Path "$repoDir\.git") {
+        Write-Host "==> Updating ripgrep source..." -ForegroundColor Cyan
+        Set-Location $repoDir
+        # Discard local patch so git pull doesn't abort
+        # (config.toml is re-patched unconditionally below)
+        git checkout -- .cargo/config.toml 2>$null
+        git pull
+    } else {
+        if (Test-Path $repoDir) {
+            Write-Host "==> Removing incomplete ripgrep source directory..." -ForegroundColor Yellow
+            Remove-Item $repoDir -Recurse -Force
+        }
+        Write-Host "==> Cloning ripgrep source..." -ForegroundColor Cyan
+        git clone https://github.com/BurntSushi/ripgrep.git $repoDir
+        Set-Location $repoDir
+    }
     if ($LASTEXITCODE -ne 0) {
-        Write-Host "✗ git pull failed" -ForegroundColor Red
+        Write-Host "✗ git pull/clone failed" -ForegroundColor Red
         return
     }
 
@@ -2504,7 +2584,7 @@ function Update-RipgrepWin {
 
     # Ensure .cargo\config.toml has lld-link as linker
     # Re-applied after every git pull in case upstream overwrites it
-    $cargoConfig = "D:\dev\ripgrep\.cargo\config.toml"
+    $cargoConfig = "F:\git-sources\ripgrep\.cargo\config.toml"
     $configContent = Get-Content $cargoConfig -Raw
     if ($configContent -notmatch 'lld-link') {
         $old = '[target.x86_64-pc-windows-msvc]
@@ -2521,7 +2601,7 @@ rustflags = ["-C", "target-feature=+crt-static"]'
 
     # Read actual PCRE2 version from source so verification is always current
     $pcre2Version = $null
-    $configAc = "D:\dev\pcre2\configure.ac"
+    $configAc = "F:\git-sources\pcre2\configure.ac"
     if (Test-Path $configAc) {
         $major = (Select-String 'pcre2_major,\s*\[(\d+)\]' $configAc).Matches[0].Groups[1].Value
         $minor = (Select-String 'pcre2_minor,\s*\[(\d+)\]' $configAc).Matches[0].Groups[1].Value
@@ -2573,7 +2653,7 @@ rustflags = ["-C", "target-feature=+crt-static"]'
     Set-Location D:\
 
     # Confirm binary is fresh, install system-wide, verify PCRE2 version
-    $rg     = "D:\dev\ripgrep\target\release\rg.exe"
+    $rg     = "F:\git-sources\ripgrep\target\release\rg.exe"
     $dest   = "D:\Programs\cargo\bin\rg.exe"
     $cutoff = (Get-Date).AddMinutes(-5)
 
@@ -2607,7 +2687,7 @@ rustflags = ["-C", "target-feature=+crt-static"]'
 }
 
 function Update-RgaWin {
-    $rgaDir  = "D:\dev\ripgrep-all"
+    $rgaDir  = "F:\git-sources\ripgrep-all"
     $destDir = "D:\Programs\cargo\bin"
 
     # ── Clone if missing, then update ────────────────────────────────
@@ -2737,7 +2817,7 @@ function Update-RgaWin {
 }
 
 function Update-GitDeltaWin {
-    $repoPath = "D:\dev\delta"
+    $repoPath = "F:\git-sources\delta"
     $repoUrl  = "https://github.com/dandavison/delta"
 
     # Clone if not present, otherwise pull
@@ -2751,6 +2831,11 @@ function Update-GitDeltaWin {
     } else {
         Write-Host "-> Repo already exists, pulling latest..." -ForegroundColor Cyan
         Set-Location $repoPath
+                git checkout -- Cargo.toml Cargo.lock
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ Failed to reset Cargo.toml/Cargo.lock before pull" -ForegroundColor Red
+            return
+        }
         git pull
         if ($LASTEXITCODE -ne 0) {
             Write-Host "✗ git pull failed" -ForegroundColor Red
@@ -2891,8 +2976,25 @@ rustflags = ["-C", "target-feature=+crt-static"]
 #====================================================
 function Update-Pcre2Win {
     # All git work BEFORE toolchain switch
-    Set-Location D:\dev\pcre2
-    git pull
+    $repoDir = "F:\git-sources\pcre2"
+    if (Test-Path "$repoDir\.git") {
+        Write-Host "==> Updating PCRE2 source..." -ForegroundColor Cyan
+        Set-Location $repoDir
+        git checkout main
+        git pull
+    } else {
+        if (Test-Path $repoDir) {
+            Write-Host "==> Removing incomplete PCRE2 source directory..." -ForegroundColor Yellow
+            Remove-Item $repoDir -Recurse -Force
+        }
+        Write-Host "==> Cloning PCRE2 source..." -ForegroundColor Cyan
+        git clone https://github.com/PCRE2Project/pcre2.git $repoDir
+        Set-Location $repoDir
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "✗ git pull/clone failed" -ForegroundColor Red
+        return
+    }
     git submodule update --init --recursive
 
     # Snapshot env
@@ -3080,10 +3182,26 @@ function Update-Pcre2Win {
 
 function Update-Pcre2 {
     # All git work BEFORE toolchain switch so MinGit never runs with polluted PATH
-    Set-Location D:\dev\pcre2.py
-    git pull
+    $repoDir = "F:\git-sources\pcre2.py"
+    if (Test-Path "$repoDir\.git") {
+        Write-Host "==> Updating pcre2.py source..." -ForegroundColor Cyan
+        Set-Location $repoDir
+        git pull
+    } else {
+        if (Test-Path $repoDir) {
+            Write-Host "==> Removing incomplete pcre2.py source directory..." -ForegroundColor Yellow
+            Remove-Item $repoDir -Recurse -Force
+        }
+        Write-Host "==> Cloning pcre2.py source..." -ForegroundColor Cyan
+        git clone --recurse-submodules https://github.com/grtetrault/pcre2.py.git $repoDir
+        Set-Location $repoDir
+    }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "✗ git pull/clone failed" -ForegroundColor Red
+        return
+    }
 
-    git config --global --add safe.directory D:/dev/pcre2.py/src/libpcre2
+    git config --global --add safe.directory F:/git-sources/pcre2.py/src/libpcre2
     Set-Location src\libpcre2
     git fetch origin
     git fetch --tags origin
@@ -3106,7 +3224,7 @@ function Update-Pcre2 {
             Write-Host "  ✓ Submodule pinned to $tag" -ForegroundColor Green
         } else {
             git checkout origin/main
-            $configureAc = "D:\dev\pcre2.py\src\libpcre2\configure.ac"
+            $configureAc = "F:\git-sources\pcre2.py\src\libpcre2\configure.ac"
             $subVer = $null
             if (Test-Path $configureAc) {
                 $maj = (Select-String "m4_define\(pcre2_major,\s*\[(\d+)\]\)" $configureAc -ErrorAction SilentlyContinue)
@@ -3126,7 +3244,7 @@ function Update-Pcre2 {
         Write-Host "  ⚠ Could not read installed header version — using origin/main" -ForegroundColor Yellow
     }
 
-    Set-Location D:\dev\pcre2.py
+    Set-Location F:\git-sources\pcre2.py
 
     # Snapshot env
     $savedPath      = $env:PATH
@@ -3179,7 +3297,7 @@ function Update-WinGo {
         [switch]$Latest
     )
 
-    $srcDir        = "D:\dev\go-src"
+    $srcDir        = "F:\git-sources\go-src"
     $bootstrapDir  = "D:\Programs\go-bootstrap-extract\go"
     $installDir    = "D:\Programs\go"
     $savedLocation = Get-Location
@@ -3221,8 +3339,8 @@ function Update-WinGo {
         # ── 3. Bootstrap check ───────────────────────────────────────────
         if (-not (Test-Path "$bootstrapDir\bin\go.exe")) {
             Write-Host "✗ Bootstrap Go not found at $bootstrapDir" -ForegroundColor Red
-            Write-Host "  Invoke-WebRequest https://go.dev/dl/go1.24.6.windows-amd64.zip -OutFile D:\dev\go-bootstrap.zip" -ForegroundColor Yellow
-            Write-Host "  Expand-Archive D:\dev\go-bootstrap.zip -DestinationPath D:\Programs\go-bootstrap-extract" -ForegroundColor Yellow
+            Write-Host "  Invoke-WebRequest https://go.dev/dl/go1.24.6.windows-amd64.zip -OutFile F:\git-sources\go-bootstrap.zip" -ForegroundColor Yellow
+            Write-Host "  Expand-Archive F:\git-sources\go-bootstrap.zip -DestinationPath D:\Programs\go-bootstrap-extract" -ForegroundColor Yellow
             return
         }
 
@@ -3250,8 +3368,8 @@ function Update-WinGo {
 
             if ($bvTuple -lt $reqTuple) {
                 Write-Host "✗ Bootstrap Go too old: found go$bvMajor.$bvMinor.$bvPatch, need go$reqMajor.$reqMinor or later" -ForegroundColor Red
-                Write-Host "  Invoke-WebRequest https://go.dev/dl/go$reqMajor.$reqMinor.$reqPatch.windows-amd64.zip -OutFile D:\dev\go-bootstrap.zip" -ForegroundColor Yellow
-                Write-Host "  Expand-Archive D:\dev\go-bootstrap.zip -DestinationPath D:\Programs\go-bootstrap-extract" -ForegroundColor Yellow
+                Write-Host "  Invoke-WebRequest https://go.dev/dl/go$reqMajor.$reqMinor.$reqPatch.windows-amd64.zip -OutFile F:\git-sources\go-bootstrap.zip" -ForegroundColor Yellow
+                Write-Host "  Expand-Archive F:\git-sources\go-bootstrap.zip -DestinationPath D:\Programs\go-bootstrap-extract" -ForegroundColor Yellow
                 return
             }
 
@@ -3293,13 +3411,13 @@ function Update-WinGo {
 
 #====================================================
 # Update-Jom
-# Pulls latest from D:\dev\jom-src and rebuilds
+# Pulls latest from F:\git-sources\jom-src and rebuilds
 # with Clang + Ninja + Qt5, installs to D:\Programs\jom
 #====================================================
 
 function Update-Jom {
-    $srcDir     = "D:\dev\jom-src"
-    $buildDir   = "D:\dev\jom-build"
+    $srcDir     = "F:\git-sources\jom-src"
+    $buildDir   = "F:\git-sources\jom-build"
     $savedLocation = Get-Location
 
     try {
@@ -3389,41 +3507,35 @@ function Update-Jom {
 function Set-VSCodeRgWire {
     $customRg = "$cargoRoot\bin\rg.exe"
 
-    # VSCode Insiders uses a versioned subfolder that changes with updates — find it dynamically
-    $vsCodeRgDir = Get-ChildItem "$vsCodeRoot" -Recurse -Filter "rg.exe" |
-                   Where-Object { $_.FullName -like "*ripgrep-universal*" } |
-                   Select-Object -First 1
-
-    if (-not $vsCodeRgDir) {
-        Write-Host "✗ VSCode bundled rg.exe not found under $vsCodeRoot" -ForegroundColor Red
-        return
-    }
-
-    $vsCodeRg = $vsCodeRgDir.FullName
-
     if (-not (Test-Path $customRg)) {
         Write-Host "✗ Custom rg.exe not found at $customRg — run Update-RipgrepWin first" -ForegroundColor Red
         return
     }
 
-    # Symlink — stays in sync after Update-RipgrepWin automatically
-    Remove-Item $vsCodeRg -Force
-    New-Item -ItemType SymbolicLink -Path $vsCodeRg -Target $customRg -ErrorAction SilentlyContinue | Out-Null
+    $targets = Get-ChildItem "$vsCodeRoot" -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue |
+               Where-Object { $_.FullName -notlike "*copilot*" }  # skip Copilot's own rg
 
-    if ((Get-Item $vsCodeRg -ErrorAction SilentlyContinue).LinkType -eq 'SymbolicLink') {
-        Write-Host "✓ VSCode rg.exe → $customRg (symlink)" -ForegroundColor Green
-    } else {
-        # Symlink needs Developer Mode or admin — fall back to copy
-        Copy-Item $customRg $vsCodeRg -Force
-        Write-Host "✓ VSCode rg.exe replaced with copy of $customRg" -ForegroundColor Green
-        Write-Host "  (Enable Developer Mode or run as admin for a symlink instead)" -ForegroundColor DarkGray
+    if (-not $targets) {
+        Write-Host "✗ VSCode bundled rg.exe not found under $vsCodeRoot" -ForegroundColor Red
+        return
     }
 
-    # Verify — versions should match
+    foreach ($t in $targets) {
+        $vsCodeRg = $t.FullName
+        Remove-Item $vsCodeRg -Force
+        New-Item -ItemType SymbolicLink -Path $vsCodeRg -Target $customRg -ErrorAction SilentlyContinue | Out-Null
+
+        if ((Get-Item $vsCodeRg -ErrorAction SilentlyContinue).LinkType -eq 'SymbolicLink') {
+            Write-Host "✓ $vsCodeRg → $customRg (symlink)" -ForegroundColor Green
+        } else {
+            Copy-Item $customRg $vsCodeRg -Force
+            Write-Host "✓ $vsCodeRg replaced with copy" -ForegroundColor Green
+            Write-Host "  (Enable Developer Mode or run as admin for symlink)" -ForegroundColor DarkGray
+        }
+    }
+
     $customVer = & $customRg --version 2>&1 | Select-Object -First 1
-    $vsCodeVer = & $vsCodeRg --version 2>&1 | Select-Object -First 1
-    Write-Host "  cargo\bin\rg: $customVer" -ForegroundColor DarkGray
-    Write-Host "  VSCode rg:    $vsCodeVer" -ForegroundColor DarkGray
+    Write-Host "  cargo\bin\rg version: $customVer" -ForegroundColor DarkGray
 }
 
 # =====================================================
@@ -3435,10 +3547,10 @@ function Find-NasmOpenSSLRegression {
     param(
         [string]$StartCommit = "18c778c",
         [string]$EndCommit   = "b2734a9",
-        [string]$OpenSSLDir  = "D:\Downloads\OpenSSL"
+        [string]$OpenSSLDir  = "F:\git-sources\openssl-src"
     )
 
-    $nasmSrc = "D:\dev\nasm-src"
+    $nasmSrc = "F:\git-sources\nasm-src"
     if (-not (Test-Path $nasmSrc)) {
         throw "NASM source directory not found at $nasmSrc"
     }
@@ -3604,10 +3716,10 @@ function Find-NasmOpenSSLRegression-New {
     param(
         [string]$StartCommit = "4a56d66", # Stable 3.02 release commit
         [string]$EndCommit = "HEAD",       # Latest broken commit
-        [string]$OpenSSLDir = "D:\Downloads\OpenSSL"
+        [string]$OpenSSLDir = "F:\git-sources\openssl-src"
     )
 
-    $nasmSrc = "D:\dev\nasm-src"
+    $nasmSrc = "F:\git-sources\nasm-src"
     if (-not (Test-Path $nasmSrc)) {
         throw "NASM source directory not found at $nasmSrc"
     }
@@ -4082,28 +4194,28 @@ if (Test-Path "$mesonRoot\meson.exe") {
 }
 
 # Auto-wire custom rg.exe into VSCode Insiders on every session
-# No-op if symlink is already correct — completes in milliseconds
-$_vsCodeRgDir = Get-ChildItem "$vsCodeRoot" -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue |
-                Where-Object { $_.FullName -like "*ripgrep-universal*" } |
-                Select-Object -First 1
-if ($_vsCodeRgDir) {
-    $_vsCodeRg = $_vsCodeRgDir.FullName
-    $_target   = (Get-Item $_vsCodeRg -ErrorAction SilentlyContinue).Target
-    if ($_target -ne "$cargoRoot\bin\rg.exe") {
-        Set-VSCodeRgWire
-    }
+$_rgTargets = Get-ChildItem "$vsCodeRoot" -Recurse -Filter "rg.exe" -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -notlike "*copilot*" }
+$_rgNeedsWire = $_rgTargets | Where-Object {
+    (Get-Item $_.FullName -ErrorAction SilentlyContinue).Target -ne "$cargoRoot\bin\rg.exe"
+}
+if ($_rgNeedsWire) {
+    Set-VSCodeRgWire
+} else {
+    $__rgVer = & "$cargoRoot\bin\rg.exe" --version 2>&1 | Select-Object -First 1
+    Write-Host "  rg: $__rgVer (all VSCode rg.exe wired OK)" -ForegroundColor DarkGray
 }
 
 #======================================================
 # Update-NpmWin: Build npm from git source (latest main)
 # Source: https://github.com/npm/cli
-# Output: D:\dev\npm-src (in-place, no copy needed)
+# Output: F:\git-sources\npm-src (in-place, no copy needed)
 # Activation: redirector in nodejs\node_modules\npm\bin\npm-cli.js
 #======================================================
 function Update-NpmWin {
     param([switch]$Update)
 
-    $npmSrc  = "D:\dev\npm-src"
+    $npmSrc  = "F:\git-sources\npm-src"
     $nodeExe = "$nodejsRoot\node.exe"
     $linkDir = "$nodejsRoot\node_modules\npm\bin"
 
@@ -4118,7 +4230,7 @@ function Update-NpmWin {
         # Use forward slashes in require() for Node.js compatibility
         $gitCliJs = ($npmSrc -replace '\\', '/') + '/bin/npm-cli.js'
         @"
-// Redirector — points to git npm at D:\dev\npm-src
+// Redirector — points to git npm at F:\git-sources\npm-src
 // Restore-NpmBundled to revert to bundled version
 require('$gitCliJs');
 "@ | Set-Content "$linkDir\npm-cli.js" -Encoding UTF8
@@ -4215,15 +4327,15 @@ function Restore-NpmBundled {
 }
 
 # ── Auto-activate on profile load if git npm is present ────────────────
-if (Test-Path "D:\dev\npm-src\bin\npm-cli.js") {
-    $env:npm_execpath      = "D:\dev\npm-src\bin\npm-cli.js"
+if (Test-Path "F:\git-sources\npm-src\bin\npm-cli.js") {
+    $env:npm_execpath      = "F:\git-sources\npm-src\bin\npm-cli.js"
     $env:NPM_CONFIG_PREFIX = $nodejsRoot
     # Ensure redirector is in place
     $_npmLinkDir = "$nodejsRoot\node_modules\npm\bin"
     if (Test-Path "$_npmLinkDir\npm-cli.js.bundled") {
-        $_gitCliJs = "D:/dev/npm-src/bin/npm-cli.js"
+        $_gitCliJs = "F:/git-sources/npm-src/bin/npm-cli.js"
         @"
-// Redirector — points to git npm at D:\dev\npm-src
+// Redirector — points to git npm at F:\git-sources\npm-src
 // Restore-NpmBundled to revert to bundled version
 require('$_gitCliJs');
 "@ | Set-Content "$_npmLinkDir\npm-cli.js" -Encoding UTF8
@@ -4483,6 +4595,16 @@ try {
     if ($subDirs.Count -eq 1 -and -not (Test-Path (Join-Path $extractedRoot 'Code - Insiders.exe'))) {
         $extractedRoot = $subDirs[0].FullName
     }
+
+    # Remove all old install files/folders EXCEPT the portable data folder,
+    # so stale versioned folders (hash-named, old resources, etc.) don't accumulate.
+    Write-Log "Cleaning old install root '$InstallDir' (preserving data folder)..."
+    Get-ChildItem -Path $InstallDir -Force | Where-Object { $_.Name -ne 'data' } | ForEach-Object {
+        Remove-Item -Path $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        Write-Log "  Removed: $($_.Name)"
+    }
+    Write-Log "Old install cleaned."
+
     Write-Log "Copying from '$extractedRoot' to '$InstallDir'..."
     Copy-Item -Path "$extractedRoot\*" -Destination $InstallDir -Recurse -Force -ErrorAction Stop
     Write-Log "Core files copied."
@@ -4563,7 +4685,9 @@ foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator
 }
 
 # Set AFTER snapshot so use-none clears it cleanly
+#$env:GIT_CONFIG_GLOBAL = "D:\Programs\msys64\home\juhi\.gitconfig"
 $env:GIT_CONFIG_GLOBAL = "D:\Programs\msys64\home\juhi\.gitconfig"
+$env:DELTA_FEATURES    = "side-by-side"
 
 # =====================================================
 # Reset-Toolchain (use-none) — defined here so snapshot
@@ -4624,5 +4748,3 @@ if ($env:TERM_PROGRAM -eq 'vscode') {
 # Startup message (fast — no subprocess calls)
 # =====================================================
 Write-Host "PS Profile loaded. Run Show-ProfileInfo for tool versions." -ForegroundColor Cyan
-
-

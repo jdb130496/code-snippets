@@ -1,6 +1,7 @@
 [CmdletBinding()]
 param(
-    [string]$SourceRoot = 'D:\dev\node-src',
+    [string]$SourceRoot = 'F:\git-sources\node-src',
+    [string]$GitExe = 'D:\Programs\MinGit\cmd\git.exe',
     [string]$InstallRoot = 'D:\Programs\nodejs',
     [ValidateRange(1, 16)]
     [int]$Jobs = 4,
@@ -10,43 +11,26 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-$pathDefaults = [ordered]@{
-    clangRoot  = 'D:\Programs\clang'
-    cmakeRoot  = 'D:\Programs\cmake'
-    ninjaRoot  = 'D:\Programs\ninja'
-    pythonRoot = 'D:\Programs\Python'
-    cargoRoot  = 'D:\Programs\cargo'
-    rustRoot   = 'D:\Programs\rustup'
-    opensslRoot = 'D:\Programs\OpenSSL'
-    zlibRoot   = 'D:\Programs\zlib'
-    zstdRoot   = 'D:\Programs\zstd'
-    sqliteRoot = 'D:\Programs\sqlite'
-    nasmRoot   = 'D:\Programs\nasm'
-}
-$profilePaths = @{}
-foreach ($name in $pathDefaults.Keys) {
-    $value = Get-Variable -Name $name -Scope 1 -ValueOnly -ErrorAction SilentlyContinue
-    if ($value) {
-        $profilePaths[$name] = [string]$value
+foreach ($name in @(
+    'clangRoot', 'cmakeRoot', 'ninjaRoot', 'pythonRoot', 'cargoRoot',
+    'rustRoot', 'opensslRoot', 'zlibRoot', 'sqliteRoot', 'nasmRoot'
+)) {
+    if (-not (Get-Variable -Name $name -Scope 1 -ErrorAction SilentlyContinue)) {
+        throw "The PowerShell profile must define the variable '$name' before running this script."
     }
 }
-foreach ($name in $pathDefaults.Keys) {
-    if (-not $profilePaths.ContainsKey($name)) {
-        $profilePaths[$name] = $pathDefaults[$name]
-    }
-}
-
-$clangRoot = $profilePaths['clangRoot']
-$cmakeRoot = $profilePaths['cmakeRoot']
-$ninjaRoot = $profilePaths['ninjaRoot']
-$pythonRoot = $profilePaths['pythonRoot']
-$cargoHome = $profilePaths['cargoRoot']
-$rustupHome = $profilePaths['rustRoot']
-$opensslRoot = $profilePaths['opensslRoot']
-$zlibRoot = $profilePaths['zlibRoot']
-$zstdRoot = $profilePaths['zstdRoot']
-$sqliteRoot = $profilePaths['sqliteRoot']
-$nasmRoot = $profilePaths['nasmRoot']
+$clangRoot = [string](Get-Variable -Name 'clangRoot' -Scope 1 -ValueOnly)
+$cmakeRoot = [string](Get-Variable -Name 'cmakeRoot' -Scope 1 -ValueOnly)
+$ninjaRoot = [string](Get-Variable -Name 'ninjaRoot' -Scope 1 -ValueOnly)
+$pythonRoot = [string](Get-Variable -Name 'pythonRoot' -Scope 1 -ValueOnly)
+$cargoHome = [string](Get-Variable -Name 'cargoRoot' -Scope 1 -ValueOnly)
+$rustupHome = [string](Get-Variable -Name 'rustRoot' -Scope 1 -ValueOnly)
+$opensslRoot = [string](Get-Variable -Name 'opensslRoot' -Scope 1 -ValueOnly)
+$zlibRoot = [string](Get-Variable -Name 'zlibRoot' -Scope 1 -ValueOnly)
+$sqliteRoot = [string](Get-Variable -Name 'sqliteRoot' -Scope 1 -ValueOnly)
+$nasmRoot = [string](Get-Variable -Name 'nasmRoot' -Scope 1 -ValueOnly)
+$profileZstdRoot = Get-Variable -Name 'zstdRoot' -Scope 1 -ValueOnly -ErrorAction SilentlyContinue
+$zstdRoot = if ($profileZstdRoot) { [string]$profileZstdRoot } else { 'D:\Programs\zstd' }
 
 if (-not $PSBoundParameters.ContainsKey('InstallRoot')) {
     $profileInstallRoot = Get-Variable -Name 'nodejsRoot' -Scope 1 -ValueOnly -ErrorAction SilentlyContinue
@@ -65,6 +49,7 @@ $promoted = $false
 $oldMoved = $false
 
 $SourceRoot = [IO.Path]::GetFullPath($SourceRoot)
+$GitExe = [IO.Path]::GetFullPath($GitExe)
 $InstallRoot = [IO.Path]::GetFullPath($InstallRoot)
 $buildRoot = Join-Path $SourceRoot 'out\Release'
 $sharedRoot = Join-Path $SourceRoot 'out\shared-deps'
@@ -167,6 +152,45 @@ function Set-EnvironmentBlockValue {
         }
     }
     $entries.Add("$Name=$Value")
+    $updated = ($entries -join [char]0) + [char]0 + [char]0
+    [IO.File]::WriteAllBytes($Path, [Text.Encoding]::ASCII.GetBytes($updated))
+}
+
+function Add-EnvironmentBlockPath {
+    param([string]$Path, [string[]]$Directories)
+    $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($Path))
+    if ($text.Length -lt 2 -or $text[$text.Length - 1] -ne [char]0 -or
+        $text[$text.Length - 2] -ne [char]0) {
+        throw "The generated Windows environment block is missing its double-NUL terminator: $Path"
+    }
+
+    $entries = [Collections.Generic.List[string]]::new()
+    $pathEntryCount = 0
+    $currentPath = ''
+    foreach ($entry in $text.Substring(0, $text.Length - 2).Split([char]0)) {
+        if ($entry -match '(?i)^PATH=(.*)$') {
+            $pathEntryCount++
+            $currentPath = $Matches[1]
+        }
+        else {
+            $entries.Add($entry)
+        }
+    }
+    if ($pathEntryCount -ne 1) {
+        throw "Expected one PATH entry in the generated environment block $Path; found $pathEntryCount."
+    }
+
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $pathParts = [Collections.Generic.List[string]]::new()
+    foreach ($directory in @($Directories) + @($currentPath -split ';')) {
+        if (-not [string]::IsNullOrWhiteSpace($directory)) {
+            $normalized = $directory.TrimEnd([char]92)
+            if ($seen.Add($normalized)) {
+                $pathParts.Add($directory)
+            }
+        }
+    }
+    $entries.Add('PATH=' + ($pathParts -join ';'))
     $updated = ($entries -join [char]0) + [char]0 + [char]0
     [IO.File]::WriteAllBytes($Path, [Text.Encoding]::ASCII.GetBytes($updated))
 }
@@ -290,6 +314,10 @@ rule asm_clang
     Set-EnvironmentBlockValue $environmentFile 'RUSTUP_TOOLCHAIN' 'nightly-x86_64-pc-windows-msvc'
     Set-EnvironmentBlockValue $environmentFile 'CC' ($clangCl.Replace([char]92, [char]47))
     Set-EnvironmentBlockValue $environmentFile 'CXX' ($clangCl.Replace([char]92, [char]47))
+    Add-EnvironmentBlockPath $environmentFile @(
+        $uvBuild,
+        (Join-Path $caresInstall 'bin')
+    )
 }
 
 function Copy-Directory {
@@ -323,22 +351,40 @@ function Test-NodeExecutable {
     Invoke-Native $NodePath @('-e', $smokeTest) $WorkingDirectory
 }
 
+Assert-Path $GitExe
+if (-not (Test-Path -LiteralPath $SourceRoot)) {
+    $sourceParent = Split-Path -Parent $SourceRoot
+    New-Item -ItemType Directory -Force -Path $sourceParent | Out-Null
+    Invoke-Native $GitExe @(
+        'clone', '--branch', 'main', '--single-branch',
+        'https://github.com/nodejs/node.git', $SourceRoot
+    ) $sourceParent
+} elseif (-not (Test-Path -LiteralPath (Join-Path $SourceRoot '.git'))) {
+    $sourceEntries = @(Get-ChildItem -LiteralPath $SourceRoot -Force)
+    if ($sourceEntries.Count -eq 0) {
+        Invoke-Native $GitExe @(
+            'clone', '--branch', 'main', '--single-branch',
+            'https://github.com/nodejs/node.git', $SourceRoot
+        ) (Split-Path -Parent $SourceRoot)
+    } else {
+        throw "SourceRoot exists but is not a Git checkout and is not empty: $SourceRoot"
+    }
+} else {
+    $trackedChanges = & $GitExe -C $SourceRoot status --porcelain --untracked-files=no
+    if ($LASTEXITCODE -ne 0) {
+        throw "Could not check Git status for $SourceRoot."
+    }
+    if ($trackedChanges) {
+        throw "Refusing to pull because $SourceRoot has tracked local changes. Commit or stash them, then rerun."
+    }
+    Invoke-Native $GitExe @(
+        '-C', $SourceRoot, 'pull', '--ff-only', 'origin', 'main'
+    ) $SourceRoot
+}
+
 Assert-Path $SourceRoot
 Assert-Path (Join-Path $SourceRoot '.git')
 Assert-Path (Join-Path $SourceRoot 'configure.py')
-
-$gitCommand = Get-Command git -CommandType Application -ErrorAction Stop |
-    Select-Object -First 1
-$trackedChanges = & $gitCommand.Source -C $SourceRoot status --porcelain --untracked-files=no
-if ($LASTEXITCODE -ne 0) {
-    throw "Could not check Git status for $SourceRoot."
-}
-if ($trackedChanges) {
-    throw "Refusing to pull because $SourceRoot has tracked local changes. Commit or stash them, then rerun."
-}
-Invoke-Native $gitCommand.Source @(
-    '-C', $SourceRoot, 'pull', '--ff-only', 'origin', 'main'
-) $SourceRoot
 
 Assert-Path $InstallRoot
 Assert-Path $clangCl

@@ -1,10 +1,9 @@
 #!/bin/bash
 set -euo pipefail
 
-SRC="/d/dev/git-src"
-STAGE="/d/dev/git-stage"
-MINGIT="/d/Programs/MinGit"
-LOG="/d/dev/build-git.log"
+SRC="/f/git-sources/git-src"
+STAGE="/f/git-sources/git-stage"
+LOG="/f/git-sources/build-git.log"
 
 #exec 1>"$LOG" 2>&1
 
@@ -88,17 +87,8 @@ make \
 mkdir -p "$STAGE/cmd"
 cp "$STAGE/bin/git.exe" "$STAGE/cmd/git.exe"
 
-# -------------------------------------------------------
-# Copy staging to MinGit
-# -------------------------------------------------------
-echo ""
-echo "=== Copying to MinGit ==="
-cp -r "$STAGE/." "$MINGIT/"
-
-BIN_VER=$("$MINGIT/bin/git.exe" --version 2>/dev/null || echo "(could not read version)")
-
 echo ""
 echo "========================================"
-echo " Build complete"
-echo " $BIN_VER"
+echo " Build complete — staged to $STAGE"
+echo " (PowerShell will copy to MinGit)"
 echo "========================================"

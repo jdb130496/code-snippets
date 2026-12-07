@@ -360,6 +360,11 @@ vsmanifest = json.loads(download_aria2c_style(payload))
 packages = {}
 for p in vsmanifest["packages"]:
   packages.setdefault(p["id"].lower(), []).append(p)
+print("\nMSBuild-related packages:")
+for pid in sorted(packages.keys()):
+    if any(x in pid for x in ['msbuild', 'microsoft.build', 'buildtools']):
+        print(f"  {pid}")
+#sys.exit(0)
 
 msvc = {}
 sdk = {}
@@ -378,7 +383,7 @@ for pid,p in packages.items():
 if args.show_versions:
   print("MSVC versions:", " ".join(sorted(msvc.keys())))
   print("Windows SDK versions:", " ".join(sorted(sdk.keys())))
-  sys.exit(0)
+  #sys.exit(0)
 
 
 def get_version_string_variants(short_ver, packages):
@@ -758,6 +763,45 @@ def _cleanup_stray_sdk_isos(keep_build=None):
       print(f"  Note: could not remove {iso_file.name}: {e}")
 
 
+_insider_sdk_page_cache = None
+
+def _get_insider_sdk_page():
+  global _insider_sdk_page_cache
+  if _insider_sdk_page_cache is None:
+    insider_url = "https://www.microsoft.com/en-us/software-download/windowsinsiderpreviewSDK"
+    req = urllib.request.Request(insider_url, headers={
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) portable-msvc-script",
+      "Accept": "text/html",
+    })
+    with urllib.request.urlopen(req, context=ssl_context, timeout=30) as res:
+      _insider_sdk_page_cache = res.read().decode("utf-8", errors="replace")
+  return _insider_sdk_page_cache
+
+def _insider_sdk_entries(page):
+  build_re = re.compile(r'10\.0\.(\d+)\.(\d+)')
+  url_re = re.compile(
+    r'href="(https://(?:go\.microsoft\.com/fwlink/[^"]+|download\.microsoft\.com/[^"]+\.exe))"',
+    re.IGNORECASE,
+  )
+  entries = []
+  matches = list(build_re.finditer(page))
+  for index, match in enumerate(matches):
+    full_ver = f"10.0.{match.group(1)}.{match.group(2)}"
+    window_end = match.start() + 2000
+    if index + 1 < len(matches):
+      window_end = min(window_end, matches[index + 1].start())
+    url_match = url_re.search(page[match.start():window_end])
+    if url_match:
+      entries.append((full_ver, url_match.group(1)))
+  return entries
+
+def get_latest_insider_sdk_build():
+  entries = _insider_sdk_entries(_get_insider_sdk_page())
+  if not entries:
+    raise ValueError("no Windows SDK installer builds found on Insider Preview page")
+  latest_version, _ = max(entries, key=lambda entry: _ver_tuple(entry[0]))
+  return latest_version.split(".")[2]
+
 def _get_sdk_url_via_insider_preview(sdk_build):
   """
   Strategy 1b – Windows Insider Preview SDK Download Center.
@@ -778,40 +822,16 @@ def _get_sdk_url_via_insider_preview(sdk_build):
   except Exception:
     pass
 
-  insider_url = "https://www.microsoft.com/en-us/software-download/windowsinsiderpreviewSDK"
-  req2 = urllib.request.Request(insider_url, headers={
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) portable-msvc-script",
-    "Accept": "text/html",
-  })
-  with urllib.request.urlopen(req2, context=ssl_context, timeout=30) as res2:
-    page = res2.read().decode("utf-8", errors="replace")
-
-  build_re = re.compile(rf'10\.0\.{re.escape(str(sdk_build))}\.(\d+)')
-  url_re = re.compile(
-    r'href="(https://(?:go\.microsoft\.com/fwlink/[^"]+|download\.microsoft\.com/[^"]+\.exe))"',
-    re.IGNORECASE,
-  )
-  best_ver = None
-  best_url = None
-  pos = 0
-  while True:
-    m = build_re.search(page, pos)
-    if not m:
-      break
-    full_ver = f"10.0.{sdk_build}.{m.group(1)}"
-    window = page[m.start(): m.start() + 2000]
-    um = url_re.search(window)
-    if um:
-      if best_ver is None or _ver_tuple(full_ver) > _ver_tuple(best_ver):
-        best_ver = full_ver
-        best_url = um.group(1)
-    pos = m.end()
-
-  if not best_url:
+  matching_entries = [
+    entry for entry in _insider_sdk_entries(_get_insider_sdk_page())
+    if entry[0].split(".")[2] == str(sdk_build)
+  ]
+  if not matching_entries:
     raise ValueError(
       f"no installer URL found for insiders build {sdk_build} on Insider Preview page"
     )
-  return best_url, best_ver
+  best_version, best_url = max(matching_entries, key=lambda entry: _ver_tuple(entry[0]))
+  return best_url, best_version
 
 
 def _get_sdk_url_via_winget_pkgs(sdk_build):
@@ -860,15 +880,15 @@ def get_sdk_installer_url(sdk_build, insiders=False):
   Try each strategy in order; return (url, full_version) from the first that
   succeeds, or (None, None) if all fail.
   """
-  strategies = []
   if insiders:
-    strategies += [
+    strategies = [
       ("Windows Insider Preview SDK page", lambda: _get_sdk_url_via_insider_preview(sdk_build)),
     ]
-  strategies += [
-    ("learn.microsoft.com/windows/apps/windows-sdk/downloads", lambda: _get_sdk_url_via_msdocs(sdk_build)),
-    ("microsoft/winget-pkgs",                                  lambda: _get_sdk_url_via_winget_pkgs(sdk_build)),
-  ]
+  else:
+    strategies = [
+      ("learn.microsoft.com/windows/apps/windows-sdk/downloads", lambda: _get_sdk_url_via_msdocs(sdk_build)),
+      ("microsoft/winget-pkgs", lambda: _get_sdk_url_via_winget_pkgs(sdk_build)),
+    ]
   for name, fn in strategies:
     try:
       url, ver = fn()
@@ -884,6 +904,17 @@ print(f"\nQuerying for latest Windows SDK installer...")
 
 if args.sdk_version:
   sdk_ver = args.sdk_version
+elif args.insiders:
+  print(f"  Checking Windows Insider Preview SDK page for latest build...")
+  try:
+    sdk_ver = get_latest_insider_sdk_build()
+    print(f"  Insider Preview page lists SDK build {sdk_ver}")
+  except (urllib.error.URLError, TimeoutError, ValueError) as err:
+    sdk_ver = max(sorted(sdk.keys()))
+    print(
+      f"  WARNING: Could not determine latest Insider SDK ({err}); "
+      f"falling back to VS manifest SDK {sdk_ver}"
+    )
 else:
   manifest_latest = max(sorted(sdk.keys()))
   print(f"  Checking learn.microsoft.com for latest SDK build...")
@@ -1064,6 +1095,49 @@ for target in targets:
   if redist_pkg:
     msvc_packages += [redist_pkg]
 
+vs_major = {"2019": 16, "2022": 17, "2026": 18}.get(args.vs, 18)
+vc_targets_version = f"v{vs_major * 10}"
+
+msbuild_component_roots = [
+  "microsoft.component.msbuild",
+  "microsoft.visualstudio.component.corebuildtools",
+  "microsoft.visualstudio.component.roslyn.compiler",
+  "microsoft.visualstudio.component.vc.corebuildtools",
+  "microsoft.visualstudio.component.vc.coreide",
+  "microsoft.visualstudio.componentgroup.nativedesktop.core",
+]
+missing_component_roots = [pid for pid in msbuild_component_roots if pid not in packages]
+if missing_component_roots:
+  sys.exit(
+    "ERROR: The selected Visual Studio manifest is missing required MSBuild/C++ "
+    "components: " + ", ".join(missing_component_roots)
+  )
+
+def resolve_package_dependencies(root_ids, package_map):
+  """Return the transitive package dependency closure for component IDs."""
+  resolved = []
+  seen = set()
+  pending = list(root_ids)
+  while pending:
+    pid = str(pending.pop()).lower()
+    if pid in seen:
+      continue
+    seen.add(pid)
+    if pid not in package_map:
+      print(f"  WARNING: dependency is absent from package manifest: {pid}")
+      continue
+    resolved.append(pid)
+    for record in package_map[pid]:
+      for dependency in record.get("dependencies", []):
+        if isinstance(dependency, str):
+          pending.append(dependency)
+        elif isinstance(dependency, dict) and dependency.get("id"):
+          pending.append(dependency["id"])
+  return resolved
+
+msbuild_packages = resolve_package_dependencies(msbuild_component_roots, packages)
+msvc_packages += [pid for pid in msbuild_packages if pid not in msvc_packages]
+
 missing_packages = []
 successful_packages = []
 _packages_lock = __import__("threading").Lock()
@@ -1094,9 +1168,10 @@ def _download_one_package(pkg):
       missing_packages.append(pkg)
     return
 
-  for payload in p["payloads"]:
+  for payload_index, payload in enumerate(p["payloads"]):
     filename = payload["fileName"]
-    fpath = DOWNLOADS / filename
+    cache_name = f"{pkg.replace('.', '_')}-{payload_index}-{Path(filename).name}"
+    fpath = DOWNLOADS / cache_name
     if fpath.exists():
       data = fpath.read_bytes()
       if hashlib.sha256(data).hexdigest() == payload["sha256"].lower():
@@ -1105,7 +1180,7 @@ def _download_one_package(pkg):
         global total_cached
         with _packages_lock:
           total_cached += len(data)
-        with zipfile.ZipFile(DOWNLOADS / filename) as z:
+        with zipfile.ZipFile(fpath) as z:
           for name in z.namelist():
             if name.startswith("Contents/"):
               out = OUTPUT / Path(name).relative_to("Contents")
@@ -1147,12 +1222,14 @@ def _download_one_package(pkg):
       with _print_lock:
         print(f"  ⚠ Hash mismatch for {filename} — skipping")
       fpath.unlink(missing_ok=True)
+      with _packages_lock:
+        missing_packages.append(pkg)
       return
     global total_download
     with _packages_lock:
       total_download += len(data)
 
-    with zipfile.ZipFile(DOWNLOADS / filename) as z:
+    with zipfile.ZipFile(fpath) as z:
       for name in z.namelist():
         if name.startswith("Contents/"):
           out = OUTPUT / Path(name).relative_to("Contents")
@@ -1177,6 +1254,12 @@ with concurrent.futures.ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
       with _packages_lock:
         missing_packages.append(pkg)
 
+_missing_msbuild = sorted(set(msbuild_packages).intersection(missing_packages))
+if _missing_msbuild:
+  sys.exit(
+    "ERROR: Required MSBuild/C++ packages could not be downloaded: "
+    + ", ".join(_missing_msbuild)
+  )
 
 print(f"\n{'='*70}")
 print(f"Downloading Windows SDK v{sdk_full_ver} packages...")
@@ -1484,8 +1567,8 @@ for target in targets:
 shutil.rmtree(OUTPUT / "DIA%20SDK")
 
 
-shutil.rmtree(OUTPUT / "Common7", ignore_errors=True)
-shutil.rmtree(OUTPUT / "VC/Tools/MSVC" / msvcv / "Auxiliary", ignore_errors=True)
+# Keep Common7 and VC\Tools\MSVC\<version>\Auxiliary: MSBuild and the C++
+# targets use files from these trees.
 for target in targets:
   for f in [f"store", "uwp", "enclave", "onecore"]:
     shutil.rmtree(OUTPUT / "VC/Tools/MSVC" / msvcv / "lib" / target / f, ignore_errors=True)
@@ -1504,13 +1587,29 @@ for target in targets:
   (OUTPUT / "VC/Tools/MSVC" / msvcv / f"bin/Host{host}/{target}/vctip.exe").unlink(missing_ok=True)
 
 
-build = OUTPUT / "VC/Auxiliary/Build"
-build.mkdir(parents=True, exist_ok=True)
-(build / "vcvarsall.bat").write_text("rem both bat files are here only for nvcc, do not call them manually")
-(build / "vcvars64.bat").touch()
-
-
 _kits_rel = _kits_root.relative_to(OUTPUT)  # e.g. "Windows Kits\10" or "Windows Kits\11"
+
+_required_build_files = [
+  OUTPUT / "MSBuild/Current/Bin/MSBuild.exe",
+  OUTPUT / "MSBuild/Microsoft/VC" / vc_targets_version / "Microsoft.Cpp.Default.props",
+  OUTPUT / "MSBuild/Microsoft/VC" / vc_targets_version / "Microsoft.Cpp.targets",
+  _kits_root / "Include" / sdkv / "um/Windows.h",
+  _kits_root / "bin" / sdkv / host / "rc.exe",
+]
+for target in targets:
+  _required_build_files.extend([
+    OUTPUT / "VC/Tools/MSVC" / msvcv / f"bin/Host{host}/{target}/cl.exe",
+    OUTPUT / "VC/Tools/MSVC" / msvcv / f"bin/Host{host}/{target}/link.exe",
+    _kits_root / "Lib" / sdkv / "um" / target / "kernel32.lib",
+  ])
+_missing_build_files = [
+  str(path.relative_to(OUTPUT)) for path in _required_build_files if not path.is_file()
+]
+if _missing_build_files:
+  sys.exit(
+    "ERROR: The downloaded toolchain is incomplete; required build files are "
+    "missing: " + ", ".join(_missing_build_files)
+  )
 
 for target in targets:
 
@@ -1519,13 +1618,19 @@ for target in targets:
 set VSCMD_ARG_HOST_ARCH={host}
 set VSCMD_ARG_TGT_ARCH={target}
 
+set VSINSTALLDIR=%~dp0
+set VCINSTALLDIR=%~dp0VC\
 set VCToolsVersion={msvcv}
 set WindowsSDKVersion={sdkv}\
 
 set VCToolsInstallDir=%~dp0VC\Tools\MSVC\{msvcv}\
+set MSBuildExtensionsPath=%~dp0MSBuild\
+set MSBuildSDKsPath=%~dp0MSBuild\Current\Sdks
+set VCTargetsPath=%~dp0MSBuild\Microsoft\VC\{vc_targets_version}\
+set WindowsSdkDir=%~dp0{_kits_rel}\
 set WindowsSdkBinPath=%~dp0{_kits_rel}\bin\
 
-set PATH=%~dp0VC\Tools\MSVC\{msvcv}\bin\Host{host}\{target};%~dp0{_kits_rel}\bin\{sdkv}\{host};%~dp0{_kits_rel}\bin\{sdkv}\{host}\ucrt;%PATH%
+set PATH=%~dp0MSBuild\Current\Bin;%~dp0VC\Tools\MSVC\{msvcv}\bin\Host{host}\{target};%~dp0{_kits_rel}\bin\{sdkv}\{host};%~dp0{_kits_rel}\bin\{sdkv}\{host}\ucrt;%PATH%
 set INCLUDE=%~dp0VC\Tools\MSVC\{msvcv}\include;%~dp0{_kits_rel}\Include\{sdkv}\ucrt;%~dp0{_kits_rel}\Include\{sdkv}\shared;%~dp0{_kits_rel}\Include\{sdkv}\um;%~dp0{_kits_rel}\Include\{sdkv}\winrt;%~dp0{_kits_rel}\Include\{sdkv}\cppwinrt
 set LIB=%~dp0VC\Tools\MSVC\{msvcv}\lib\{target};%~dp0{_kits_rel}\Lib\{sdkv}\ucrt\{target};%~dp0{_kits_rel}\Lib\{sdkv}\um\{target}
 """
@@ -1535,6 +1640,8 @@ print(f"\n{'='*70}")
 print(f"Installation Summary")
 print(f"{'='*70}")
 print(f"MSVC version installed: {msvcv}")
+print(f"MSBuild components   : {len(msbuild_packages)} packages requested")
+print(f"MSBuild targets      : {vc_targets_version}")
 print(f"SDK installer version : {sdk_full_ver}")
 print(f"SDK folder version    : {sdkv}  (on-disk folder name, always ends in .0)")
 print(f"Packages downloaded: {len(successful_packages)}/{len(msvc_packages)}")
