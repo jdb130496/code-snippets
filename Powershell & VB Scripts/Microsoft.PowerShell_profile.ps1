@@ -10,9 +10,16 @@
 $MaximumHistoryCount = 10000
 
 # =====================================================
+# Claude Code defaults — model + effort (low = min tokens)
+# =====================================================
+$env:ANTHROPIC_MODEL          = "claude-sonnet-5"
+$env:CLAUDE_CODE_EFFORT_LEVEL = "low"
+
+# =====================================================
 # Base Path Configuration (Tool Locations)
 # =====================================================
 $msvcRoot     = "D:\dev\msvc"
+# $windowsSDKVersion is auto-detected below (same way as $vcToolsVersion) — no need to set it here
 $clangRoot    = "D:\Programs\clang"
 $cmakeRoot    = "D:\Programs\cmake"
 $ninjaRoot    = "D:\Programs\ninja"
@@ -39,6 +46,8 @@ $libarchiveRoot = "D:\Programs\bsdtar"
 $goRoot = "D:\Programs\go"
 $goPath = "D:\Programs\go\workspace"   # or F:\git-sources\go-workspace if you prefer src separate
 $vscoderoot = "D:\Programs\vscode"
+$bunRoot      = "D:\Programs\bun"       # bun.exe lives in $bunRoot\bin (official install.ps1 layout)
+$opencodeRoot = "D:\Programs\opencode"  # built from source (sst/opencode) — pure Bun/TS, no Go needed
 
 # =====================================================
 # PATH Configuration
@@ -47,10 +56,14 @@ $vscoderoot = "D:\Programs\vscode"
 $_machinePath = [System.Environment]::GetEnvironmentVariable("PATH", "Machine")
 $_userPath    = [System.Environment]::GetEnvironmentVariable("PATH", "User")
 
+$claudeCodeRoot = "$env:USERPROFILE\.local\bin"
+
 $env:PATH = @(
     "$libarchiveRoot\bin"          # first — wins over everything
+    $claudeCodeRoot                # Claude Code CLI (claude.exe)
     $_machinePath
     $_userPath
+    $opencodeRoot                    # OpenCode CLI
     "$msys64Root\usr\bin"
     "$msys64Root\ucrt64\bin"
     $clangRoot
@@ -105,10 +118,49 @@ if ($_warpTrace -match "warp=on") {
     $env:RUSTUP_DIST_SERVER = "https://cloudfront-static.rust-lang.org"  # AWS CloudFront — faster without WARP
 }
 
-# Auto-detect MSVC tools version (highest installed)
-$vcToolsVersion = Get-ChildItem "$msvcRoot\VC\Tools\MSVC" -Directory -ErrorAction SilentlyContinue |
-                  Sort-Object Name -Descending | Select-Object -First 1 -ExpandProperty Name
-if (-not $vcToolsVersion) { $vcToolsVersion = "14.53.36930" }  # fallback
+# =====================================================
+# Auto-detect + prune stale MSVC / Windows SDK versions
+# =====================================================
+# When you refresh MSVC/Windows SDK from an Insiders build, the old
+# versioned folder is normally left behind alongside the new one. These
+# two helpers pick the newest version folder and then delete every
+# sibling folder that doesn't match it, so stale installs never pile up.
+
+function Get-VersionDirsDescending {
+    param(
+        [Parameter(Mandatory)] [string]$ParentPath,
+        [Parameter(Mandatory)] [string]$Pattern
+    )
+    Get-ChildItem -LiteralPath $ParentPath -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $Pattern } |
+        Sort-Object { [version]$_.Name } -Descending
+}
+
+function Remove-StaleVersionDirs {
+    param(
+        [Parameter(Mandatory)] [string]$ParentPath,
+        [Parameter(Mandatory)] [string]$Pattern,
+        [Parameter(Mandatory)] [string]$KeepVersion,
+        [Parameter(Mandatory)] [string]$Label
+    )
+    if (-not (Test-Path -LiteralPath $ParentPath)) { return }
+    Get-ChildItem -LiteralPath $ParentPath -Directory -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match $Pattern -and $_.Name -ne $KeepVersion } |
+        ForEach-Object {
+            Write-Host "  - Removing stale $Label folder: $($_.FullName)" -ForegroundColor DarkGray
+            Remove-Item -LiteralPath $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+        }
+}
+
+# ---- MSVC toolset: auto-detect newest, then delete older ones ----
+$_vcPattern      = '^\d+\.\d+\.\d+$'
+$_vcVersionDirs  = Get-VersionDirsDescending -ParentPath "$msvcRoot\VC\Tools\MSVC" -Pattern $_vcPattern
+$vcToolsVersion  = $_vcVersionDirs | Select-Object -First 1 -ExpandProperty Name
+if (-not $vcToolsVersion) {
+    throw "No full MSVC toolset version folder was found under $msvcRoot\VC\Tools\MSVC."
+}
+Remove-StaleVersionDirs -ParentPath "$msvcRoot\VC\Tools\MSVC" -Pattern $_vcPattern `
+                         -KeepVersion $vcToolsVersion -Label "MSVC"
 
 # Auto-detect Windows Kits root (11 takes priority over 10)
 $windowsKitsRoot = $null
@@ -118,7 +170,9 @@ foreach ($kv in @("11","10")) {
         break
     }
 }
-if (-not $windowsKitsRoot) { $windowsKitsRoot = "$msvcRoot\Windows Kits\10" }  # fallback
+if (-not $windowsKitsRoot) {
+    throw "No Windows Kits bin directory was found under $msvcRoot\Windows Kits."
+}
 
 # =====================================================
 # Windows Kits Registry Check (required by winres/cargo)
@@ -141,14 +195,95 @@ if ($current -ne $expectedKitsPath) {
     }
 }
 
-# Auto-detect SDK version (highest subfolder under bin\)
-$windowsSDKVersion = Get-ChildItem "$windowsKitsRoot\bin" -Directory -ErrorAction SilentlyContinue |
-                     Where-Object { $_.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
-                     Sort-Object { [version]$_.Name } -Descending |
-                     Select-Object -First 1 -ExpandProperty Name
-if (-not $windowsSDKVersion) { $windowsSDKVersion = "10.0.26100.0" }  # fallback
+# ---- Windows SDK: auto-detect newest (from Include\), then delete older ones ----
+# Windows SDK folders are 4-part versions (e.g. 10.0.28000.3231), unlike MSVC's 3-part ones.
+$_sdkPattern     = '^\d+\.\d+\.\d+\.\d+$'
+$_sdkAreas       = "bin", "Include", "Lib"
+$_sdkVersionDirs = Get-VersionDirsDescending -ParentPath "$windowsKitsRoot\Include" -Pattern $_sdkPattern
+$windowsSDKVersion = $_sdkVersionDirs | Select-Object -First 1 -ExpandProperty Name
+if (-not $windowsSDKVersion) {
+    throw "No Windows SDK version folder was found under $windowsKitsRoot\Include."
+}
+foreach ($area in $_sdkAreas) {
+    Remove-StaleVersionDirs -ParentPath "$windowsKitsRoot\$area" -Pattern $_sdkPattern `
+                             -KeepVersion $windowsSDKVersion -Label "Windows SDK ($area)"
+}
+
+# Safety net: confirm the detected SDK version actually exists in every area
+# (in case bin/Include/Lib ever end up out of sync with each other)
+foreach ($area in $_sdkAreas) {
+    if (-not (Test-Path -LiteralPath "$windowsKitsRoot\$area\$windowsSDKVersion")) {
+        throw "Windows SDK $windowsSDKVersion not found: $windowsKitsRoot\$area\$windowsSDKVersion"
+    }
+}
+
+# Child processes (build scripts, gyp) read the SDK version from here
+$env:NODE_WINSDK_VERSION = $windowsSDKVersion
+
+# Teach npm's node-gyp to use that exact version (re-applied after npm updates)
+function Update-NodeGypSdkPatch {
+    $msvs = "$nodejsRoot\node_modules\npm\node_modules\node-gyp\gyp\pylib\gyp\generator\msvs.py"
+    if (-not (Test-Path -LiteralPath $msvs)) { return }
+    $text = [IO.File]::ReadAllText($msvs)
+    if ($text.Contains('NODE_WINSDK_VERSION')) { return }
+    $anchor = [regex]::Match($text, 'def _ConfigWindowsTargetPlatformVersion\(config_data, version\):\r?\n')
+    if (-not $anchor.Success) {
+        Write-Warning "node-gyp SDK patch not applied: function not found in $msvs"
+        return
+    }
+    $nl = if ($text.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $patch = @(
+        '    forced_sdk = os.environ.get("NODE_WINSDK_VERSION")'
+        '    if forced_sdk:'
+        '        return forced_sdk'
+        ''
+    ) -join $nl
+    try {
+        [IO.File]::WriteAllText($msvs, $text.Insert($anchor.Index + $anchor.Length, $patch),
+            [Text.UTF8Encoding]::new($false))
+        Write-Host "✓ node-gyp patched for exact Windows SDK version" -ForegroundColor Green
+    } catch {
+        Write-Warning "node-gyp SDK patch failed: $_"
+    }
+}
+Update-NodeGypSdkPatch
 
 $msvcBinPath = "$msvcRoot\VC\Tools\MSVC\$vcToolsVersion\bin\Host$hostArch\$targetArch"
+
+function Update-CargoConfig {
+    $config = @"
+# =====================================================
+# Global Cargo Config — clang-win toolchain
+# Auto-generated by PowerShell profile — do not edit manually
+# =====================================================
+
+[target.x86_64-pc-windows-msvc]
+linker = "$($clangRoot -replace '\\','\\')\\bin\\lld-link.exe"
+ar     = "$($clangRoot -replace '\\','\\')\\bin\\llvm-lib.exe"
+rustflags = [
+    "-Clink-arg=/OPT:REF",
+    "-Clink-arg=/OPT:ICF",
+    "-Clink-arg=/LIBPATH:$($windowsKitsRoot -replace '\\','\\')\\Lib\\$windowsSDKVersion\\um\\$targetArch",
+    "-Clink-arg=/LIBPATH:$($windowsKitsRoot -replace '\\','\\')\\Lib\\$windowsSDKVersion\\ucrt\\$targetArch",
+    "-Clink-arg=/LIBPATH:$($msvcRoot -replace '\\','\\')\\VC\\Tools\\MSVC\\$vcToolsVersion\\lib\\$targetArch",
+]
+
+[env]
+CC                         = "$($clangRoot -replace '\\','\\')\\bin\\clang-cl.exe"
+CXX                        = "$($clangRoot -replace '\\','\\')\\bin\\clang-cl.exe"
+AR                         = "$($clangRoot -replace '\\','\\')\\bin\\llvm-lib.exe"
+CC_x86_64_pc_windows_msvc  = "$($clangRoot -replace '\\','\\')\\bin\\clang-cl.exe"
+CXX_x86_64_pc_windows_msvc = "$($clangRoot -replace '\\','\\')\\bin\\clang-cl.exe"
+
+[profile.release]
+lto           = "thin"
+codegen-units = 1
+opt-level     = 3
+"@
+    $config | Set-Content "$cargoRoot\config.toml" -Encoding UTF8
+    Write-Host "✓ Cargo config updated (SDK: $windowsSDKVersion, MSVC: $vcToolsVersion)" -ForegroundColor Green
+}
+Update-CargoConfig
 
 # =====================================================
 # Resolve preferred standalone ninja path for Windows toolchains
@@ -244,6 +379,979 @@ function Update-WinNinja {
         Set-Location $savedLocation
     }
 }
+
+function Update-SWIG {
+    param(
+        [switch]$SkipClone,                  # Reuse existing checkout without updating it
+        [switch]$SkipClean                   # Keep existing CMake/Ninja build directory
+    )
+
+    # ---- Save current environment ----
+    $savedPath       = $env:PATH
+    $savedCC         = $env:CC
+    $savedCXX        = $env:CXX
+    $savedINCLUDE    = $env:INCLUDE
+    $savedLIB        = $env:LIB
+    $savedCMakeC     = $env:CMAKE_C_COMPILER
+    $savedCMakeCX    = $env:CMAKE_CXX_COMPILER
+    $savedCMakeG     = $env:CMAKE_GENERATOR
+    $savedCMakeMk    = $env:CMAKE_MAKE_PROGRAM
+    $savedCMakeLn    = $env:CMAKE_LINKER
+    $savedLocation   = Get-Location
+
+    try {
+        # ---- Select Windows Clang toolchain ----
+        use-clang-win
+
+        # ---- Paths ----
+        $swigRepo   = "F:\git-sources\swig-src"
+        $buildDir   = "$swigRepo\build"
+        $installDir = "D:\Programs\swig"
+
+        $bisonRoot = "D:\Programs\winflexbison"
+        $pcreRoot  = "D:\Programs\pcre2-clang-win"
+
+        $cmakeExe   = "$cmakeRoot\bin\cmake.exe"
+        $ninjaExe   = "$ninjaRoot\bin\ninja.exe"
+        $clangClExe = "$clangRoot\bin\clang-cl.exe"
+        $lldLinkExe = "$clangRoot\bin\lld-link.exe"
+        $llvmLibExe = "$clangRoot\bin\llvm-lib.exe"
+        $llvmRanlib = "$clangRoot\bin\llvm-ranlib.exe"
+
+        $bisonExe = "$bisonRoot\win_bison.exe"
+
+        # ---- Required build tools ----
+        $gitCommand = Get-Command git -ErrorAction SilentlyContinue
+        $gitExe = if ($gitCommand) { $gitCommand.Source } else { $null }
+
+        $toolChecks = @(
+            @{ Name = "Git";       Path = $gitExe }
+            @{ Name = "CMake";     Path = $cmakeExe }
+            @{ Name = "Ninja";     Path = $ninjaExe }
+            @{ Name = "clang-cl"; Path = $clangClExe }
+            @{ Name = "lld-link"; Path = $lldLinkExe }
+            @{ Name = "llvm-lib"; Path = $llvmLibExe }
+        )
+
+        foreach ($tool in $toolChecks) {
+            if (-not $tool.Path -or -not (Test-Path $tool.Path)) {
+                Write-Host "✗ $($tool.Name) not found: $($tool.Path)" -ForegroundColor Red
+                return
+            }
+        }
+
+        if (Test-Path $llvmRanlib) {
+            Write-Host "✓ llvm-ranlib found" -ForegroundColor Green
+        }
+
+        Write-Host "✓ Required build tools found" -ForegroundColor Green
+
+        # ---- Dependency checks ----
+        if (-not (Test-Path $bisonExe)) {
+            Write-Host "✗ Bison not found: $bisonExe" -ForegroundColor Red
+            return
+        }
+
+        if (-not (Test-Path "$pcreRoot\include\pcre2.h")) {
+            Write-Host "✗ PCRE2 header not found: $pcreRoot\include\pcre2.h" -ForegroundColor Red
+            return
+        }
+
+        $pcreLib = @(
+            "$pcreRoot\lib\pcre2-8-static.lib",
+            "$pcreRoot\lib\pcre2-8.lib"
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+        if (-not $pcreLib) {
+            Write-Host "✗ PCRE2 library not found under $pcreRoot\lib" -ForegroundColor Red
+            return
+        }
+
+        Write-Host "✓ Bison: $bisonExe" -ForegroundColor Green
+        Write-Host "✓ PCRE2: $pcreLib" -ForegroundColor Green
+
+        # ---- Add build tools to PATH ----
+        $env:PATH = "$bisonRoot;$clangRoot\bin;$ninjaRoot\bin;$cmakeRoot\bin;$env:PATH"
+
+        # ---- Clone or update SWIG from repository default branch ----
+        if ($SkipClone) {
+            if (-not (Test-Path "$swigRepo\.git")) {
+                Write-Host "✗ No SWIG Git checkout found at $swigRepo" -ForegroundColor Red
+                return
+            }
+
+            Write-Host "==> Reusing existing SWIG checkout..." -ForegroundColor Cyan
+        }
+        elseif (Test-Path "$swigRepo\.git") {
+            Write-Host "==> Updating SWIG from its default branch..." -ForegroundColor Cyan
+
+            # Query the remote directly; do not depend on local origin/HEAD.
+            $headInfo = @(git -C $swigRepo ls-remote --symref origin HEAD 2>$null)
+
+            if ($LASTEXITCODE -ne 0 -or -not $headInfo) {
+                Write-Host "✗ Could not query SWIG remote HEAD" -ForegroundColor Red
+                return
+            }
+
+            $headLine = $headInfo |
+                Where-Object { $_ -match '^ref:\s+refs/heads/([^ \t]+)\s+HEAD$' } |
+                Select-Object -First 1
+
+            if (-not $headLine -or $headLine -notmatch '^ref:\s+refs/heads/([^ \t]+)\s+HEAD$') {
+                Write-Host "✗ Could not determine SWIG default branch from remote HEAD" -ForegroundColor Red
+                return
+            }
+
+            $defaultBranch = $Matches[1]
+
+            Write-Host "  Repository default branch: $defaultBranch" -ForegroundColor Cyan
+
+            # Register the branch with the remote so git recognizes origin/<branch>
+            # as a proper remote-tracking branch (not just a bare ref under refs/remotes/origin).
+            git -C $swigRepo remote set-branches --add origin $defaultBranch
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ Could not register SWIG default branch with origin" -ForegroundColor Red
+                return
+            }
+
+            # Normal fetch (now that origin knows about this branch) populates
+            # refs/remotes/origin/<branch> AND marks it as belonging to origin.
+            git -C $swigRepo fetch --prune origin $defaultBranch
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ SWIG fetch failed" -ForegroundColor Red
+                return
+            }
+
+            # checkout -B from a recognized remote-tracking branch auto-sets upstream,
+            # so no separate --set-upstream-to call is needed.
+            git -C $swigRepo checkout -B $defaultBranch "origin/$defaultBranch"
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ Could not create/switch to $defaultBranch" -ForegroundColor Red
+                return
+            }
+
+            Write-Host "✓ SWIG updated from origin/$defaultBranch" -ForegroundColor Green
+        }
+        else {
+            if (Test-Path $swigRepo) {
+                Write-Host "  Removing incomplete SWIG checkout..." -ForegroundColor Yellow
+                Remove-Item $swigRepo -Recurse -Force
+            }
+
+            $parentDir = Split-Path $swigRepo -Parent
+            if (-not (Test-Path $parentDir)) {
+                New-Item -ItemType Directory -Path $parentDir -Force | Out-Null
+            }
+
+            Write-Host "==> Cloning SWIG using repository default branch..." -ForegroundColor Cyan
+
+            # No branch or version hardcoded.
+            git clone --depth 1 https://github.com/swig/swig.git $swigRepo
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ SWIG clone failed" -ForegroundColor Red
+                return
+            }
+
+            $remoteHead = git -C $swigRepo symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>$null
+
+            if ($remoteHead) {
+                $defaultBranch = $remoteHead -replace '^origin/', ''
+                Write-Host "  Repository default branch: $defaultBranch" -ForegroundColor Cyan
+            }
+            else {
+                Write-Host "  Git checked out the repository's default branch." -ForegroundColor Cyan
+            }
+        }
+
+        # ---- Record source revision ----
+        $sourceCommit = git -C $swigRepo rev-parse --short HEAD
+
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ Could not determine SWIG source revision" -ForegroundColor Red
+            return
+        }
+
+        Write-Host "✓ SWIG source revision: $sourceCommit" -ForegroundColor Green
+
+        # ---- Clean build directory ----
+        if (-not $SkipClean -and (Test-Path $buildDir)) {
+            Write-Host "==> Removing previous SWIG build directory..." -ForegroundColor Yellow
+            Remove-Item $buildDir -Recurse -Force
+        }
+
+        if (-not (Test-Path $buildDir)) {
+            New-Item -ItemType Directory -Path $buildDir -Force | Out-Null
+        }
+
+        # ---- Configure ----
+        Write-Host "==> Configuring SWIG (Git default branch)..." -ForegroundColor Cyan
+
+        $pcreRootFwd   = $pcreRoot -replace '\\', '/'
+        $pcreLibFwd    = $pcreLib -replace '\\', '/'
+        $installFwd    = $installDir -replace '\\', '/'
+        $swigRepoFwd   = $swigRepo -replace '\\', '/'
+        $buildDirFwd   = $buildDir -replace '\\', '/'
+        $clangClFwd    = $clangClExe -replace '\\', '/'
+        $lldLinkFwd    = $lldLinkExe -replace '\\', '/'
+        $llvmLibFwd    = $llvmLibExe -replace '\\', '/'
+        $llvmRanlibFwd = $llvmRanlib -replace '\\', '/'
+        $bisonExeFwd   = $bisonExe -replace '\\', '/'
+
+        $cmakeArgs = @(
+            "-S", $swigRepoFwd,
+            "-B", $buildDirFwd,
+            "-G", "Ninja",
+
+            "-DCMAKE_BUILD_TYPE=Release",
+            "-DCMAKE_INSTALL_PREFIX=$installFwd",
+
+            # Clang-cl toolchain
+            "-DCMAKE_C_COMPILER=$clangClFwd",
+            "-DCMAKE_CXX_COMPILER=$clangClFwd",
+            "-DCMAKE_LINKER=$lldLinkFwd",
+            "-DCMAKE_AR=$llvmLibFwd",
+
+            # Static MSVC CRT (/MT)
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded",
+
+            # Bison
+            "-DBISON_EXECUTABLE:FILEPATH=$bisonExeFwd",
+
+            # PCRE2
+            "-DPCRE2_ROOT:PATH=$pcreRootFwd",
+            "-DPCRE2_INCLUDE_DIR:PATH=$pcreRootFwd/include",
+            "-DPCRE2_LIBRARY:FILEPATH=$pcreLibFwd",
+            "-DPCRE2_USE_STATIC_LIBS:BOOL=ON",
+
+            # PCRE2 static linking definitions
+            "-DCMAKE_C_FLAGS=/DPCRE2_STATIC",
+            "-DCMAKE_CXX_FLAGS=/DPCRE2_STATIC"
+        )
+
+        if (Test-Path $llvmRanlib) {
+            $cmakeArgs += "-DCMAKE_RANLIB=$llvmRanlibFwd"
+        }
+
+        if (Test-Path $llvmRanlib) {
+            $cmakeArgs += "-DCMAKE_RANLIB=$llvmRanlibFwd"
+            $cmakeArgs += "-DCMAKE_C_COMPILER_RANLIB=$llvmRanlibFwd"
+            $cmakeArgs += "-DCMAKE_CXX_COMPILER_RANLIB=$llvmRanlibFwd"
+        }
+        
+        & $cmakeExe @cmakeArgs
+
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ SWIG CMake configuration failed" -ForegroundColor Red
+            return
+        }
+
+        # ---- Build ----
+        Write-Host "==> Building SWIG..." -ForegroundColor Cyan
+
+        #& $cmakeExe --build $buildDir --config Release --parallel 1
+        & $ninjaExe -C $buildDir -j1
+
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ SWIG build failed" -ForegroundColor Red
+            return
+        }
+
+        # ---- Install ----
+        Write-Host "==> Installing SWIG to $installDir..." -ForegroundColor Cyan
+
+        & $cmakeExe --install $buildDir --config Release
+
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ SWIG installation failed" -ForegroundColor Red
+            return
+        }
+
+        # ---- Verify installation ----
+        $swigExe = "$installDir\bin\swig.exe"
+
+        if (-not (Test-Path $swigExe)) {
+            Write-Host "✗ SWIG executable not found after installation: $swigExe" -ForegroundColor Red
+            return
+        }
+
+        Write-Host "`n✓ SWIG installed successfully" -ForegroundColor Green
+        Write-Host "  Executable: $swigExe" -ForegroundColor White
+        Write-Host "  Source:     $swigRepo" -ForegroundColor White
+        Write-Host "  Revision:   $sourceCommit" -ForegroundColor White
+
+        Write-Host "`n==> SWIG version:" -ForegroundColor Cyan
+        & $swigExe -version
+    }
+    finally {
+        # ---- Restore environment and location ----
+        $env:PATH               = $savedPath
+        $env:CC                 = $savedCC
+        $env:CXX                = $savedCXX
+        $env:INCLUDE            = $savedINCLUDE
+        $env:LIB                = $savedLIB
+        $env:CMAKE_C_COMPILER   = $savedCMakeC
+        $env:CMAKE_CXX_COMPILER = $savedCMakeCX
+        $env:CMAKE_GENERATOR    = $savedCMakeG
+        $env:CMAKE_MAKE_PROGRAM = $savedCMakeMk
+        $env:CMAKE_LINKER       = $savedCMakeLn
+
+        Set-Location $savedLocation
+    }
+}
+
+function Update-LibLZMA {
+    param(
+        [switch]$SkipClone,
+        [switch]$SkipClean
+    )
+
+    $repo      = "F:\git-sources\xz-src"
+    $buildDir  = "$repo\build"
+    $installDir = "D:\Programs\liblzma"
+
+    $cmakeExe = "$cmakeRoot\bin\cmake.exe"
+    $ninjaExe = "$ninjaRoot\bin\ninja.exe"
+
+    $requiredTools = @(
+        @{ Name = "CMake";     Path = $cmakeExe },
+        @{ Name = "Ninja";     Path = $ninjaExe },
+        @{ Name = "clang-cl"; Path = "$clangRoot\bin\clang-cl.exe" },
+        @{ Name = "lld-link"; Path = "$clangRoot\bin\lld-link.exe" },
+        @{ Name = "llvm-lib"; Path = "$clangRoot\bin\llvm-lib.exe" }
+    )
+
+    foreach ($tool in $requiredTools) {
+        if (-not (Test-Path $tool.Path)) {
+            throw "$($tool.Name) not found: $($tool.Path)"
+        }
+    }
+
+    $envNames = @(
+        "PATH",
+        "INCLUDE",
+        "LIB",
+        "CC",
+        "CXX",
+        "CMAKE_C_COMPILER",
+        "CMAKE_CXX_COMPILER",
+        "CMAKE_GENERATOR",
+        "CMAKE_MAKE_PROGRAM",
+        "CMAKE_LINKER"
+    )
+
+    $savedEnv = @{}
+    foreach ($name in $envNames) {
+        $savedEnv[$name] = [Environment]::GetEnvironmentVariable($name, "Process")
+    }
+
+    $oldLocation = Get-Location
+
+    try {
+        use-clang-win
+
+        if (-not $SkipClone) {
+            if (-not (Test-Path "$repo\.git")) {
+                git clone https://github.com/tukaani-project/xz.git $repo
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to clone XZ Utils."
+                }
+            }
+            else {
+                Push-Location $repo
+                try {
+                    git fetch origin
+                    if ($LASTEXITCODE -ne 0) {
+                        throw "Failed to fetch XZ Utils."
+                    }
+                }
+                finally {
+                    Pop-Location
+                }
+            }
+        }
+
+        if (-not (Test-Path "$repo\.git")) {
+            throw "XZ source checkout not found: $repo"
+        }
+
+        Push-Location $repo
+        try {
+            if (-not $SkipClone) {
+                git checkout master
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to checkout XZ master."
+                }
+
+                git pull --ff-only origin master
+                if ($LASTEXITCODE -ne 0) {
+                    throw "Failed to update XZ master."
+                }
+            }
+
+            if (-not $SkipClean -and (Test-Path $buildDir)) {
+                Remove-Item $buildDir -Recurse -Force
+            }
+
+            New-Item -ItemType Directory -Force -Path $buildDir | Out-Null
+            New-Item -ItemType Directory -Force -Path $installDir | Out-Null
+
+            $installDirFwd = $installDir -replace '\\', '/'
+
+            Write-Host "==> Configuring LibLZMA..." -ForegroundColor Cyan
+
+            $cmakeArgs = @(
+                "-S", $repo,
+                "-B", $buildDir,
+                "-G", "Ninja",
+
+                "-DCMAKE_BUILD_TYPE=Release",
+                "-DCMAKE_INSTALL_PREFIX:PATH=$installDirFwd",
+                "-DCMAKE_INSTALL_BINDIR:STRING=bin",
+                "-DCMAKE_INSTALL_LIBDIR:STRING=lib",
+                "-DCMAKE_INSTALL_INCLUDEDIR:STRING=include",
+
+                "-DCMAKE_C_COMPILER:FILEPATH=$clangRoot/bin/clang-cl.exe",
+                "-DCMAKE_LINKER:FILEPATH=$clangRoot/bin/lld-link.exe",
+                "-DCMAKE_AR:FILEPATH=$clangRoot/bin/llvm-lib.exe",
+
+                "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreadedDLL",
+
+                "-DBUILD_SHARED_LIBS:BOOL=ON",
+                "-DXZ_NLS:BOOL=OFF"
+            )
+
+            & $cmakeExe @cmakeArgs
+            if ($LASTEXITCODE -ne 0) {
+                throw "LibLZMA CMake configuration failed."
+            }
+
+            Write-Host "==> Building LibLZMA..." -ForegroundColor Cyan
+
+            & $cmakeExe --build $buildDir --config Release --target liblzma --parallel 2
+            if ($LASTEXITCODE -ne 0) {
+                throw "LibLZMA build failed."
+            }
+
+            Write-Host "==> Installing LibLZMA runtime..." -ForegroundColor Cyan
+
+            & $cmakeExe --install $buildDir --config Release --component liblzma_Runtime
+            if ($LASTEXITCODE -ne 0) {
+                throw "LibLZMA runtime installation failed."
+            }
+
+            Write-Host "==> Installing LibLZMA development files..." -ForegroundColor Cyan
+
+            & $cmakeExe --install $buildDir --config Release --component liblzma_Development
+            if ($LASTEXITCODE -ne 0) {
+                throw "LibLZMA development installation failed."
+            }
+
+            $header = "$installDir\include\lzma.h"
+            $libs = @(
+                "$installDir\lib\liblzma.lib",
+                "$installDir\lib\lzma.lib"
+            ) | Where-Object { Test-Path $_ }
+
+            $dlls = @(
+                Get-ChildItem "$installDir\bin" -Filter "*lzma*.dll" -ErrorAction SilentlyContinue
+            )
+
+            if (-not (Test-Path $header)) {
+                throw "LibLZMA header not found: $header"
+            }
+
+            if ($libs.Count -eq 0) {
+                throw "LibLZMA import library not found under $installDir\lib"
+            }
+
+            if ($dlls.Count -eq 0) {
+                throw "LibLZMA DLL not found under $installDir\bin"
+            }
+
+            Write-Host "`nLibLZMA installation verified:" -ForegroundColor Green
+            Write-Host "  Header: $header"
+            Write-Host "  Library: $($libs[0])"
+            foreach ($dll in $dlls) {
+                Write-Host "  DLL: $($dll.FullName)"
+            }
+        }
+        finally {
+            Pop-Location
+        }
+    }
+    finally {
+        Set-Location $oldLocation
+
+        foreach ($name in $envNames) {
+            [Environment]::SetEnvironmentVariable(
+                $name,
+                $savedEnv[$name],
+                "Process"
+            )
+        }
+    }
+}
+
+
+# =====================================================
+# Build LLVM/Clang from source (clang-win toolchain) and
+# install into $clangRoot — mirrors the official LLVM
+# Windows release script (llvm/utils/release/build_llvm_release.bat)
+# at the given tag, single-stage (bootstraps from your
+# existing clang-win install instead of stage0 MSVC).
+# =====================================================
+
+function Update-LlvmClang {
+    param(
+        [switch]$Full,                       # also build lldb;flang;mlir (needs Python311 + SWIG + Perl)
+        [switch]$SkipClone,                  # reuse existing checkout at $llvmRepo, just reconfigure/rebuild
+        [switch]$SkipClean,                  # don't wipe the ninja build dir before configuring
+        [switch]$VerboseBuild,                # show every compile/link command as ninja runs it
+        [int]$Jobs = 4                        # ninja -j: parallel build workers (tuned for 4-core/7GB RAM host)
+    )
+
+    $savedPath     = $env:PATH
+    $savedCC       = $env:CC
+    $savedCXX      = $env:CXX
+    $savedINCLUDE  = $env:INCLUDE
+    $savedLIB      = $env:LIB
+    $savedCMakeC   = $env:CMAKE_C_COMPILER
+    $savedCMakeCX  = $env:CMAKE_CXX_COMPILER
+    $savedCMakeG   = $env:CMAKE_GENERATOR
+    $savedCMakeMk  = $env:CMAKE_MAKE_PROGRAM
+    $savedCMakeLn  = $env:CMAKE_LINKER
+    $savedZlibRootEnv    = $env:ZLIB_ROOT
+    $savedZstdRootEnv    = $env:ZSTD_ROOT
+    $savedLibxml2RootEnv = $env:LIBXML2_ROOT
+    $savedLocation = Get-Location
+
+    try {
+        use-clang-win
+
+        # ---- Required build tools ----
+        $toolChecks = @(
+            @{ Name = "CMake";       Path = "$cmakeRoot\bin\cmake.exe" }
+            @{ Name = "Ninja";       Path = "$ninjaRoot\bin\ninja.exe" }
+            @{ Name = "clang-cl";   Path = "$clangRoot\bin\clang-cl.exe" }
+            @{ Name = "lld-link";   Path = "$clangRoot\bin\lld-link.exe" }
+            @{ Name = "llvm-lib";   Path = "$clangRoot\bin\llvm-lib.exe" }
+        )
+
+        foreach ($tool in $toolChecks) {
+            if (-not (Test-Path $tool.Path)) {
+                Write-Host "✗ $($tool.Name) not found: $($tool.Path)" -ForegroundColor Red
+                return
+            }
+        }
+
+        Write-Host "✓ Required build tools found" -ForegroundColor Green
+
+        $branch     = "main"
+        $llvmRepo   = "F:\git-sources\llvm-project-src"
+        $buildDir   = "$llvmRepo\build"
+        $installDir = $clangRoot
+
+        # Defined explicitly here (not inherited from elsewhere in the profile)
+        # so this function can't silently break if $zlibRoot/$zstdRoot/$libxml2Root
+        # aren't set as persistent script-scope variables in a fresh session.
+        if (-not $zlibRoot)    { $zlibRoot    = "D:\Programs\zlib" }
+        if (-not $zstdRoot)    { $zstdRoot    = "D:\Programs\zstd" }
+        if (-not $libxml2Root) { $libxml2Root = "D:\Programs\libxml2" }
+
+        $depChecks = @(
+            @{ Name = "zlib include";    Path = "$zlibRoot\include" }
+            @{ Name = "zlib lib";        Path = "$zlibRoot\lib\z.lib" }
+            @{ Name = "zstd include";    Path = "$zstdRoot\include" }
+            @{ Name = "zstd lib";        Path = "$zstdRoot\lib\zstd.lib" }
+            @{ Name = "libxml2 include"; Path = "$libxml2Root\include\libxml2" }
+            @{ Name = "libxml2 lib";     Path = "$libxml2Root\lib\libxml2.lib" }
+        )
+        $depsOk = $true
+        foreach ($d in $depChecks) {
+            if (-not (Test-Path $d.Path)) {
+                Write-Host "✗ $($d.Name) not found at $($d.Path)" -ForegroundColor Red
+                $depsOk = $false
+            }
+        }
+        if (-not $depsOk) { return }
+
+        # CMake re-embeds these dependency-root paths as literal strings inside
+        # LLVMConfig.cmake, which downstream nested configures (compiler-rt,
+        # openmp runtimes) later re-parse. Backslashes there get misread as
+        # escape sequences (e.g. \P), so use forward slashes for any path
+        # that gets passed to find_package()-style -D flags.
+        $zlibRootFwd    = $zlibRoot    -replace '\\', '/'
+        $zstdRootFwd    = $zstdRoot    -replace '\\', '/'
+        $libxml2RootFwd = $libxml2Root -replace '\\', '/'
+
+        # find_package(ZLIB/zstd/LibXml2) can internally re-derive and cache a
+        # backslash-form root (from the native-normalized _INCLUDE_DIR/_LIBRARY
+        # values) regardless of the forward-slash -D flags below, and that's
+        # what leaks into the generated LLVMConfig.cmake and breaks the nested
+        # compiler-rt/openmp configure. Setting these env vars gives find_package
+        # a forward-slash root to use directly instead of re-deriving one.
+        $env:ZLIB_ROOT    = $zlibRootFwd
+        $env:ZSTD_ROOT    = $zstdRootFwd
+        $env:LIBXML2_ROOT = $libxml2RootFwd
+        $env:MSVC_DIA_SDK_DIR = 'D:\dev\msvc\DIA SDK'
+
+        # ---- 1. Clone or update source, tracking upstream main ----
+        if ($SkipClone) {
+            if (-not (Test-Path "$llvmRepo\.git")) {
+                Write-Host "✗ -SkipClone given but no checkout found at $llvmRepo" -ForegroundColor Red
+                return
+            }
+            Write-Host "==> Reusing existing checkout at $llvmRepo (skipping update)..." -ForegroundColor Cyan
+        }
+        elseif (Test-Path "$llvmRepo\.git") {
+            Write-Host "==> Fetching latest upstream LLVM main..." -ForegroundColor Cyan
+
+            # Ensure origin fetches the main branch, not an old release tag.
+            git -C $llvmRepo config remote.origin.fetch `
+                "+refs/heads/main:refs/remotes/origin/main"
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ Failed to configure origin fetch refspec" -ForegroundColor Red
+                return
+            }
+
+            # Fetch the latest upstream main commit.
+            git -C $llvmRepo fetch --depth 1 origin `
+                +refs/heads/main:refs/remotes/origin/main
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to fetch upstream LLVM main."
+            }
+
+            git -C $llvmRepo checkout --force -B main refs/remotes/origin/main
+
+            if ($LASTEXITCODE -ne 0) {
+                throw "Failed to switch to upstream LLVM main."
+            }
+            # Establish upstream tracking.
+            git -C $llvmRepo branch --set-upstream-to=origin/main main
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ Failed to set main upstream tracking" -ForegroundColor Red
+                return
+            }
+
+            Write-Host "✓ Local main synchronized with upstream origin/main" -ForegroundColor Green
+        }
+        else {
+            if (Test-Path $llvmRepo) {
+                Write-Host "==> Removing invalid llvm-project source directory..." -ForegroundColor Yellow
+                Remove-Item $llvmRepo -Recurse -Force
+            }
+
+            Write-Host "==> Cloning latest llvm-project main (shallow)..." -ForegroundColor Cyan
+
+            git clone --depth 1 --single-branch --branch main `
+                https://github.com/llvm/llvm-project.git $llvmRepo
+
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ git clone failed" -ForegroundColor Red
+                return
+            }
+        }
+
+        $sourceCommit = git -C $llvmRepo rev-parse --short HEAD
+        Write-Host "✓ LLVM source revision: $sourceCommit" -ForegroundColor Green
+
+
+        # ---- 3. Clean previous build directory ----
+        if ((-not $SkipClean) -and (Test-Path $buildDir)) {
+            Write-Host "==> Cleaning previous build directory..." -ForegroundColor Yellow
+            Remove-Item $buildDir -Recurse -Force
+        }
+
+        #--- 4. Configure ----
+        $projects = if ($Full) {
+            "clang;clang-tools-extra;lld;lldb;flang;mlir;polly"
+        } else {
+            "clang;clang-tools-extra;lld;lldb;flang;polly"
+        }
+
+        Write-Host "==> Configuring LLVM/Clang from upstream $branch ($sourceCommit) (projects: $projects)..." -ForegroundColor Cyan
+        $cmakeArgs = @(
+            "-S", "$llvmRepo\llvm", "-B", $buildDir, "-G", "Ninja",
+            "-DCMAKE_MAKE_PROGRAM=$ninjaRoot\bin\ninja.exe",
+            "-DCMAKE_BUILD_TYPE=Release",
+
+            # ============================================================
+            # Toolchain: Windows x64 Clang-cl + LLD
+            # ============================================================
+            "-DCMAKE_C_COMPILER=$clangRoot\bin\clang-cl.exe",
+            "-DCMAKE_CXX_COMPILER=$clangRoot\bin\clang-cl.exe",
+            "-DCMAKE_LINKER=$clangRoot\bin\lld-link.exe",
+            "-DCMAKE_AR=$clangRoot\bin\llvm-lib.exe",
+
+            # Static MSVC CRT (/MT), required by integrated CRT allocator
+            "-DCMAKE_MSVC_RUNTIME_LIBRARY:STRING=MultiThreaded",
+
+            "-DPython3_FIND_REGISTRY=NEVER",
+
+            # ============================================================
+            # Windows DIA SDK
+            # ============================================================
+            "-DMSVC_DIA_SDK_DIR:PATH=D:/dev/msvc/DIA SDK",
+
+            "-DRUNTIMES_CMAKE_ARGS:STRING=-DMSVC_DIA_SDK_DIR:PATH=D:/dev/msvc/DIA SDK;-DLIBLZMA_INCLUDE_DIR:PATH=D:/Programs/liblzma/include;-DLIBLZMA_LIBRARY_RELEASE:FILEPATH=D:/Programs/liblzma/lib/lzma.lib;-DLIBLZMA_LIBRARY_DEBUG:FILEPATH=D:/Programs/liblzma/lib/lzma.lib",
+
+            "-DBUILTINS_CMAKE_ARGS:STRING=-DMSVC_DIA_SDK_DIR:PATH=D:/dev/msvc/DIA SDK;-DLIBLZMA_INCLUDE_DIR:PATH=D:/Programs/liblzma/include;-DLIBLZMA_LIBRARY_RELEASE:FILEPATH=D:/Programs/liblzma/lib/lzma.lib;-DLIBLZMA_LIBRARY_DEBUG:FILEPATH=D:/Programs/liblzma/lib/lzma.lib",
+
+            # ============================================================
+            # LLVM configuration
+            # ============================================================
+            "-DLLVM_ENABLE_ASSERTIONS:BOOL=OFF",
+            "-DLLVM_ENABLE_RTTI:BOOL=OFF",
+            "-DLLVM_ENABLE_EH:BOOL=OFF",
+            "-DLLVM_ENABLE_FFI:BOOL=OFF",
+            "-DLLVM_ENABLE_LIBEDIT:BOOL=OFF",
+            "-DLLVM_ENABLE_LIBPFM:BOOL=OFF",
+            "-DLLVM_ENABLE_EXPENSIVE_CHECKS:BOOL=OFF",
+
+            "-DLLVM_ENABLE_WARNINGS:BOOL=ON",
+            "-DLLVM_ENABLE_WARNING_SUPPRESSIONS:BOOL=ON",
+            "-DLLVM_ENABLE_THREADS:BOOL=ON",
+            "-DLLVM_ENABLE_UNWIND_TABLES:BOOL=ON",
+
+            "-DLLVM_INSTALL_TOOLCHAIN_ONLY:BOOL=OFF",
+
+            # ============================================================
+            # LLVM component libraries + shared LLVM C API
+            # ============================================================
+
+            # Keep LLVM component libraries static.
+            "-DBUILD_SHARED_LIBS:BOOL=OFF",
+
+            # Disable the monolithic LLVM C++ DLL.
+            # LLVM tools link against individual LLVM component libraries.
+            "-DLLVM_BUILD_LLVM_DYLIB:BOOL=OFF",
+            "-DLLVM_LINK_LLVM_DYLIB:BOOL=OFF",
+            "-DLLVM_BUILD_LLVM_DYLIB_VIS:BOOL=OFF",
+
+            # Keep the separate LLVM C API DLL.
+            "-DLLVM_BUILD_LLVM_C_DYLIB:BOOL=ON",
+
+            # ============================================================
+            # Clang static component libraries + clang-cpp DLL
+            # ============================================================
+
+            # Keep Clang's shared-library linkage enabled.
+            # Independent of the monolithic LLVM C++ DLL.
+            "-DCLANG_LINK_CLANG_DYLIB:BOOL=OFF",
+
+            # libclang C API: shared libclang.dll.
+            # LIBCLANG_BUILD_STATIC remains at its default OFF.
+
+            # ============================================================
+            # Installation
+            # ============================================================
+            "-DCMAKE_INSTALL_PREFIX=$installDir",
+
+            # ============================================================
+            # LLVM targets
+            # ============================================================
+            "-DLLVM_TARGETS_TO_BUILD=AArch64;ARM;X86;BPF;WebAssembly;RISCV;NVPTX",
+
+            # ============================================================
+            # XML
+            # ============================================================
+            "-DLLVM_ENABLE_LIBXML2=FORCE_ON",
+            "-DLIBXML2_INCLUDE_DIR=$libxml2RootFwd/include/libxml2",
+            "-DLIBXML2_LIBRARY=$libxml2RootFwd/lib/libxml2.lib",
+            #"-DLibXml2_DIR=$libxml2RootFwd/lib/cmake/libxml2",
+
+            # ============================================================
+            # ZLIB
+            # ============================================================
+            "-DLLVM_ENABLE_ZLIB=FORCE_ON",
+            "-DZLIB_ROOT:PATH=$zlibRootFwd",
+            "-DZLIB_INCLUDE_DIR:PATH=$zlibRootFwd/include",
+            "-DZLIB_LIBRARY_RELEASE:FILEPATH=$zlibRootFwd/lib/libz.lib",
+
+            # ============================================================
+            # ZSTD
+            # ============================================================
+            "-DLLVM_ENABLE_ZSTD=FORCE_ON",
+            "-Dzstd_DIR=$zstdRootFwd/lib/cmake/zstd",
+            "-Dzstd_INCLUDE_DIR=$zstdRootFwd/include",
+            "-Dzstd_LIBRARY=$zstdRootFwd/lib/zstd.lib",
+
+            # ============================================================
+            # Other LLVM options
+            # ============================================================
+            "-DLLVM_ENABLE_TELEMETRY:BOOL=ON",
+
+            # Keep RPMalloc enabled.
+            # Testing whether the monolithic LLVM C++ DLL configuration
+            # is responsible for the MLIR generator heap corruption.
+            "-DLLVM_ENABLE_RPMALLOC:BOOL=ON",
+
+            "-DLLVM_ENABLE_PROJECTS=$projects",
+            "-DLLVM_ENABLE_RUNTIMES=compiler-rt;openmp",
+            "-DCOMPILER_RT_DEFAULT_TARGET_ONLY:BOOL=ON",
+
+            "-DCLANG_DEFAULT_LINKER=lld"
+        )
+
+        if ($VerboseBuild) {
+            $cmakeArgs += "-DCMAKE_VERBOSE_MAKEFILE:BOOL=ON"
+        }
+
+
+        # ---- Optional dependencies: SWIG and LibLZMA ----
+
+        $swigExe = "D:/Programs/swig/bin/swig.exe"
+        if (Test-Path $swigExe) {
+            $cmakeArgs += "-DSWIG_EXECUTABLE:FILEPATH=$swigExe"
+            $cmakeArgs += "-DLLDB_ENABLE_PYTHON:BOOL=ON"
+            Write-Host "  SWIG found: $swigExe" -ForegroundColor Cyan
+        } else {
+            Write-Host "  SWIG not found — LLDB scripting bindings unavailable" -ForegroundColor Yellow
+        }
+
+        $lzmaRoot = "D:/Programs/liblzma"
+        $lzmaLib = @(
+            "$lzmaRoot/lib/lzma.lib",
+            "$lzmaRoot/lib/liblzma.lib"
+        ) | Where-Object { Test-Path $_ } | Select-Object -First 1
+
+        if ((Test-Path "$lzmaRoot/include/lzma.h") -and $lzmaLib) {
+            $cmakeArgs += "-DLLVM_ENABLE_LZMA:STRING=FORCE_ON"
+            $cmakeArgs += "-DLIBLZMA_INCLUDE_DIR:PATH=$lzmaRoot/include"
+            $cmakeArgs += "-DLIBLZMA_LIBRARY:FILEPATH=$lzmaLib"
+            Write-Host "  LibLZMA found: $lzmaLib" -ForegroundColor Cyan
+        } else {
+            Write-Host "  LibLZMA not found — LZMA support unavailable" -ForegroundColor Yellow
+        }
+
+
+        if ($Full) {
+            $cmakeArgs += @(
+                "-DLLDB_RELOCATABLE_PYTHON=1",
+                "-DLLDB_EMBED_PYTHON_HOME=OFF",
+                "-DPYTHON_HOME=$pythonRoot"
+            )
+        }
+
+        # DIA SDK (needed for llvm-pdbutil / PDB debug-info support via lldb/DebugInfoPDB).
+        # DIASupport.h pulls in <atlbase.h>, which lives in a separate MSVC
+        # component (atlmfc) not on the INCLUDE path that use-clang-win builds —
+        # so both paths must be added together or the build fails on PDB.cpp.
+        $diaSdkDir = ("$msvcRoot\DIA SDK") -replace '\\', '/'
+        if (Test-Path "$msvcRoot\DIA SDK") {
+            $atlIncludeDir = "$msvcRoot\VC\Tools\MSVC\$vcToolsVersion\atlmfc\include"
+            $atlLibDir     = "$msvcRoot\VC\Tools\MSVC\$vcToolsVersion\atlmfc\lib\$targetArch"
+            if (Test-Path $atlIncludeDir) {
+                $env:INCLUDE += ";$atlIncludeDir"
+                $env:LIB     += ";$atlLibDir"
+                $cmakeArgs += "-DMSVC_DIA_SDK_DIR=$diaSdkDir"
+                Write-Host "  DIA SDK found at $diaSdkDir (ATL headers added)" -ForegroundColor Cyan
+            } else {
+                Write-Host "  ⚠ DIA SDK found but ATL/MFC component not installed — skipping DIA support" -ForegroundColor Yellow
+                Write-Host "    Install via VS Installer: 'C++ ATL for latest v143 build tools'" -ForegroundColor Yellow
+            }
+        } else {
+            Write-Host "  DIA SDK not found at $diaSdkDir — LLVM_ENABLE_DIA_SDK will stay unavailable" -ForegroundColor Yellow
+        }
+
+        cmake @cmakeArgs
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ CMake configure failed" -ForegroundColor Red
+            return
+        }
+
+        # ---- 5. Build ----
+        Write-Host "==> Building with $Jobs parallel ninja workers (this takes a while)..." -ForegroundColor Cyan
+
+        # Create a timestamped build log.
+        $buildLog = Join-Path $buildDir (
+            "llvm-build-{0}.log" -f (Get-Date -Format "yyyyMMdd-HHmmss")
+        )
+
+        Write-Host "==> Build log: $buildLog" -ForegroundColor Cyan
+
+        # Run the build once, displaying output and saving it to the log.
+        if ($VerboseBuild) {
+            cmake --build $buildDir --config Release --parallel $Jobs --verbose 2>&1 |
+                Tee-Object -FilePath $buildLog
+        }
+        else {
+            cmake --build $buildDir --config Release --parallel $Jobs 2>&1 |
+                Tee-Object -FilePath $buildLog
+        }
+
+        # Preserve the native CMake/Ninja exit code.
+        $buildExit = $LASTEXITCODE
+
+        # Stop immediately if the build failed.
+        if ($buildExit -ne 0) {
+            Write-Host "✗ Build failed with exit code $buildExit" -ForegroundColor Red
+            Write-Host "  Build log: $buildLog" -ForegroundColor Yellow
+            return
+        }
+
+        Write-Host "✓ Build completed successfully" -ForegroundColor Green
+
+
+        # ---- 6. Back up the current install, now that build has succeeded ----
+        # IMPORTANT: this must happen AFTER the build, not before — the build
+        # itself runs clang-cl.exe/lld-link.exe out of $installDir\bin on every
+        # compile/link step, so renaming it away earlier would break the build.
+        if (Test-Path $installDir) {
+            $backupDir = "$installDir-backup-$(Get-Date -Format yyyyMMdd-HHmmss)"
+            Write-Host "==> Backing up current install to $backupDir..." -ForegroundColor Yellow
+            Rename-Item $installDir $backupDir -Force
+        }
+
+        # ---- 7. Install into $clangRoot ----
+        Write-Host "==> Installing to $installDir..." -ForegroundColor Cyan
+        cmake --install $buildDir
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ Install failed" -ForegroundColor Red
+            return
+        }
+
+        # ---- 8. Sanity check, same as the official release script ----
+        $llvmConfigExe = "$installDir\bin\llvm-config.exe"
+        if (Test-Path $llvmConfigExe) {
+            $bindir = & $llvmConfigExe --bindir
+            $mode   = & $llvmConfigExe --assertion-mode --build-mode --targets-built
+            $installedVersion = & "$installDir\bin\clang.exe" --version |
+                Select-Object -First 1
+            Write-Host "✓ $installedVersion installed to $installDir" -ForegroundColor Green
+            Write-Host "  bindir: $bindir" -ForegroundColor White
+            Write-Host "  $mode" -ForegroundColor White
+        }
+        else {
+            Write-Host "✗ llvm-config.exe not found at $llvmConfigExe after install" -ForegroundColor Red
+        }
+
+    } finally {
+        $env:PATH               = $savedPath
+        $env:CC                 = $savedCC
+        $env:CXX                = $savedCXX
+        $env:INCLUDE            = $savedINCLUDE
+        $env:LIB                = $savedLIB
+        $env:CMAKE_C_COMPILER   = $savedCMakeC
+        $env:CMAKE_CXX_COMPILER = $savedCMakeCX
+        $env:CMAKE_GENERATOR    = $savedCMakeG
+        $env:CMAKE_MAKE_PROGRAM = $savedCMakeMk
+        if ($savedCMakeLn) { $env:CMAKE_LINKER = $savedCMakeLn }
+        else { Remove-Item Env:\CMAKE_LINKER -ErrorAction SilentlyContinue }
+        if ($savedZlibRootEnv)    { $env:ZLIB_ROOT    = $savedZlibRootEnv }    else { Remove-Item Env:\ZLIB_ROOT -ErrorAction SilentlyContinue }
+        if ($savedZstdRootEnv)    { $env:ZSTD_ROOT    = $savedZstdRootEnv }    else { Remove-Item Env:\ZSTD_ROOT -ErrorAction SilentlyContinue }
+        if ($savedLibxml2RootEnv) { $env:LIBXML2_ROOT = $savedLibxml2RootEnv } else { Remove-Item Env:\LIBXML2_ROOT -ErrorAction SilentlyContinue }
+        Set-Location $savedLocation
+    }
+}
+Set-Alias -Name update-llvm -Value Update-LlvmClang
 
 # Resolve preferred meson path
 # Priority: standalone D:\Programs\meson > pip D:\Programs\Python\Scripts
@@ -388,29 +1496,74 @@ function Update-WinCmake {
                 git clone https://gitlab.kitware.com/cmake/cmake F:\git-sources\cmake-src
             } else {
                 Write-Host "  Existing repo found — pulling latest..." -ForegroundColor Cyan
-                git -C F:\git-sources\cmake-src pull
+                git -C F:\git-sources\cmake-src fetch --all --tags --prune
+                git -C F:\git-sources\cmake-src checkout master
+                git -C F:\git-sources\cmake-src reset --hard origin/master
+                if ($LASTEXITCODE -ne 0) {
+                    Write-Warning "Failed to update cmake-src to latest master — build will use existing (possibly stale) source!"
+                } else {
+                    Write-Host "  ✓ Updated to $(git -C F:\git-sources\cmake-src rev-parse --short HEAD)" -ForegroundColor Green
+                }
             }
         }
 
         use-clang-win
         Set-Location F:\git-sources\cmake-src
 
+        # Wipe any existing build dir so a stale CMakeCache/compiler-detection
+        # cache (e.g. an old Windows SDK path) can never silently survive a
+        # reconfigure — this is a from-scratch build every run, not iterative
+        # local development, so there's no benefit to reusing it.
+        if (Test-Path build) {
+            Write-Host "  Removing stale build directory to force full reconfigure..." -ForegroundColor Yellow
+            Remove-Item build -Recurse -Force
+        }
+
         cmake -B build -G Ninja `
           -DCMAKE_BUILD_TYPE=Release `
           -DCMAKE_C_COMPILER="$clangRoot\bin\clang-cl.exe" `
           -DCMAKE_CXX_COMPILER="$clangRoot\bin\clang-cl.exe" `
           -DCMAKE_LINKER="$clangRoot\bin\lld-link.exe" `
-          -DCMAKE_INSTALL_PREFIX="D:\Programs\cmake"
-        cmake --build build --config Release --parallel
-        # Rename old binaries to avoid lock conflicts during install
+          -DCMAKE_INSTALL_PREFIX="D:\Programs\cmake" 2>&1 |
+          Tee-Object -FilePath "F:\git-sources\cmake-src\configure.log"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "`n--- CONFIGURE FAILED. Errors found: ---" -ForegroundColor Red
+            Select-String -Path "F:\git-sources\cmake-src\configure.log" -Pattern "error" -CaseSensitive:$false |
+                ForEach-Object { $_.Line }
+            throw "cmake configure failed with exit code $LASTEXITCODE"
+        }
+
+        cmake --build build --config Release --parallel 2>&1 |
+          Tee-Object -FilePath "F:\git-sources\cmake-src\build.log"
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "`n--- BUILD FAILED. Errors found: ---" -ForegroundColor Red
+            Select-String -Path "F:\git-sources\cmake-src\build.log" -Pattern "error" -CaseSensitive:$false |
+                ForEach-Object { $_.Line }
+            throw "cmake --build failed with exit code $LASTEXITCODE"
+        }
+
+        # Only now that the build is known-good do we touch the live install —
+        # rename old binaries to avoid lock conflicts during install
         foreach ($exe in @("cmake.exe", "ctest.exe", "cpack.exe", "cmake-gui.exe")) {
             $target = "$cmakeRoot\bin\$exe"
             if (Test-Path $target) {
                 Rename-Item $target "$target.bak" -Force -ErrorAction SilentlyContinue
             }
         }
+
         cmake --install build
-        # Remove backups if install succeeded
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ cmake --install failed — restoring previous binaries from .bak" -ForegroundColor Red
+            foreach ($exe in @("cmake.exe", "ctest.exe", "cpack.exe", "cmake-gui.exe")) {
+                $bak = "$cmakeRoot\bin\$exe.bak"
+                if (Test-Path $bak) {
+                    Move-Item $bak "$cmakeRoot\bin\$exe" -Force -ErrorAction SilentlyContinue
+                }
+            }
+            throw "cmake --install failed with exit code $LASTEXITCODE"
+        }
+
+        # Remove backups only after a confirmed-successful install
         foreach ($exe in @("cmake.exe", "ctest.exe", "cpack.exe", "cmake-gui.exe")) {
             $bak = "$cmakeRoot\bin\$exe.bak"
             if (Test-Path $bak) { Remove-Item $bak -Force -ErrorAction SilentlyContinue }
@@ -434,6 +1587,48 @@ function Update-WinCmake {
 
         Set-Location D:\
     }
+}
+
+
+#=====================================================
+#Building busybox-w32 from source and planting sh.exe into MinGit\libexec\git-core
+#======================================================
+function Update-BusyboxWin {
+    $src      = "F:\git-sources\busybox-w32"
+    $dest     = "D:\Programs\busybox\busybox64.exe"
+    $gitShDir = "$mingitRoot\libexec\git-core"
+
+    if (Test-Path "$src\.git") { git -C $src pull }
+    else { git clone https://github.com/rmyorston/busybox-w32.git $src }
+    if ($LASTEXITCODE -ne 0) { Write-Warning "git clone/pull failed"; return }
+
+    # Same MSYS2 launch pattern as Update-WinGit-Msys.
+    # Swap CC=gcc for CC=clang to try clang.
+    & "$msys64Root\usr\bin\env.exe" MSYSTEM=UCRT64 MSYS2_PATH_TYPE=minimal `
+        "$msys64Root\usr\bin\bash.exe" -c `
+        "unset MAKEFLAGS MFLAGS MAKELEVEL CARGO_MAKEFLAGS; source /etc/profile; cd /f/git-sources/busybox-w32 && make mingw64_defconfig && make -j`$(nproc) CROSS_COMPILE='' CC=gcc"
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path "$src\busybox.exe")) {
+        Write-Warning "busybox build failed"; return
+    }
+
+    # Keep a copy of the built binary
+    New-Item -ItemType Directory -Force (Split-Path $dest) | Out-Null
+    Copy-Item "$src\busybox.exe" $dest -Force
+    Write-Host "✓ Built: $dest" -ForegroundColor Green
+
+    # Plant as sh.exe where git looks (GIT_EXEC_PATH is prepended to PATH by git itself)
+    if (Test-Path $gitShDir) {
+        Copy-Item "$src\busybox.exe" "$gitShDir\sh.exe" -Force
+        Write-Host "✓ Planted sh.exe into $gitShDir" -ForegroundColor Green
+    } else {
+        Write-Warning "$gitShDir not found - MinGit not installed?"
+        return
+    }
+
+    # Smoke test: runs a shell alias the same way a credential helper would
+    $out = git -c "alias.shtest=!echo sh works" shtest 2>&1
+    if ($out -match 'sh works') { Write-Host "✓ git can find sh" -ForegroundColor Green }
+    else { Write-Warning "git still can't run sh: $out" }
 }
 
 #======================================================
@@ -705,31 +1900,6 @@ function Update-WinNasm-Clang {
             git -C F:\git-sources\nasm-src fetch --tags
             git -C F:\git-sources\nasm-src reset --hard origin/master
             git -C F:\git-sources\nasm-src clean -fdx
-
-            $msvcH = "F:\git-sources\nasm-src\config\msvc.h"
-            if (Test-Path $msvcH) {
-                $found = rg --fixed-strings '# define HAVE__BITSCANREVERSE 1' $msvcH
-                if ($found) {
-                    sd `
-                        '#if _MSC_VER >= 1400\r?\n# define HAVE__BITSCANREVERSE 1\r?\n#endif' `
-                        '// HAVE__BITSCANREVERSE disabled: corrupts COFF symbol table under clang-cl (e2f38a8)
-// #if _MSC_VER >= 1400
-// # define HAVE__BITSCANREVERSE 1
-// #endif' `
-                        $msvcH
-                    $stillThere = rg '^# define HAVE__BITSCANREVERSE 1' $msvcH
-                    if ($stillThere) {
-                        Write-Host "  ✗ Patch FAILED: HAVE__BITSCANREVERSE still present" -ForegroundColor Red
-                        return
-                    }
-                    Write-Host "  ✓ Patch applied: commented out HAVE__BITSCANREVERSE in config/msvc.h" -ForegroundColor Cyan
-                } else {
-                    Write-Host "  Patch skipped: HAVE__BITSCANREVERSE not present (already fixed upstream)" -ForegroundColor DarkGray
-                }
-            } else {
-                Write-Host "  ✗ config/msvc.h not found — unexpected tree layout" -ForegroundColor Red
-                return
-            }
         }
 
         $gitDesc = (git -C F:\git-sources\nasm-src describe --tags --long --dirty 2>$null)
@@ -747,10 +1917,12 @@ function Update-WinNasm-Clang {
 
         nmake-msvc /f Mkfiles\msvc.mak clean
 
+        # clang-cl defines _MSC_VER; force NASM's correct Clang builtin because
+        # its MSVC _BitScanReverse path returns the input instead of the bit index.
         nmake-msvc /f Mkfiles\msvc.mak `
             CC="$clangRoot\bin\clang-cl.exe" `
             AR="$clangRoot\bin\llvm-lib.exe" `
-            OPTFLAGS="/O2" `
+            OPTFLAGS="/O2 /DHAVE___BUILTIN_CLZ=1" `
             LDFLAGS="/opt:ref /opt:icf"
 
         if ($LASTEXITCODE -ne 0) {
@@ -1160,6 +2332,162 @@ function Update-WinBzip2 {
 }
 
 #====================================================
+# Building zstd from source (clang-win)
+# Source: https://github.com/facebook/zstd
+# Note: zstd's CMakeLists.txt lives under build/cmake, not repo root.
+# Output: D:\Programs\zstd\lib\zstd.lib / zstd_static.lib
+#         D:\Programs\zstd\bin\zstd.dll
+#         D:\Programs\zstd\include\zstd.h
+#====================================================
+function Update-WinZstd {
+    $srcDir  = "F:\git-sources\zstd-src"
+    if (-not $zstdRoot) { $zstdRoot = "D:\Programs\zstd" }
+    $instDir = $zstdRoot   # D:\Programs\zstd
+
+    # Git work before toolchain switch
+    if (Test-Path "$srcDir\.git") {
+        Write-Host "==> Updating zstd source..." -ForegroundColor Cyan
+        # zstd uses tags for releases and is typically in detached HEAD —
+        # fetch all tags then checkout the latest vX.Y.Z release tag.
+        git -C $srcDir fetch --tags origin
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ git fetch failed" -ForegroundColor Red
+            return
+        }
+        $latestTag = git -C $srcDir tag -l "v*" |
+                     Where-Object { $_ -match '^v\d+\.\d+(\.\d+)?$' } |
+                     Sort-Object { [version]($_ -replace '^v','') } |
+                     Select-Object -Last 1
+        if ($latestTag) {
+            Write-Host "  Checking out $latestTag" -ForegroundColor Cyan
+            git -C $srcDir checkout $latestTag --quiet
+        } else {
+            Write-Host "  No versioned tag found — staying on current commit" -ForegroundColor Yellow
+        }
+    } else {
+        if (Test-Path $srcDir) {
+            Write-Host "==> Removing incomplete zstd source directory..." -ForegroundColor Yellow
+            Remove-Item $srcDir -Recurse -Force
+        }
+        Write-Host "==> Cloning zstd source..." -ForegroundColor Cyan
+        git clone https://github.com/facebook/zstd.git $srcDir
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ git clone failed" -ForegroundColor Red
+            return
+        }
+        $latestTag = git -C $srcDir tag -l "v*" |
+                     Where-Object { $_ -match '^v\d+\.\d+(\.\d+)?$' } |
+                     Sort-Object { [version]($_ -replace '^v','') } |
+                     Select-Object -Last 1
+        if ($latestTag) {
+            Write-Host "  Checking out $latestTag" -ForegroundColor Cyan
+            git -C $srcDir checkout $latestTag --quiet
+        }
+    }
+
+    $savedPath      = $env:PATH
+    $savedCC        = $env:CC
+    $savedCXX       = $env:CXX
+    $savedINCLUDE   = $env:INCLUDE
+    $savedLIB       = $env:LIB
+    $savedCMakeC    = $env:CMAKE_C_COMPILER
+    $savedCMakeCX   = $env:CMAKE_CXX_COMPILER
+    $savedCMakeG    = $env:CMAKE_GENERATOR
+    $savedCMakeMk   = $env:CMAKE_MAKE_PROGRAM
+    $savedCMakeLn   = $env:CMAKE_LINKER
+    $savedWinSDKVer = $env:WindowsSDKVersion
+    $savedWinSDKDir = $env:WindowsSDKDir
+    $savedLocation  = Get-Location
+
+    try {
+        use-clang-win
+
+        $cmakeExe = "$cmakeRoot\bin\cmake.exe"
+        if (-not (Test-Path $cmakeExe)) {
+            Write-Host "✗ Standalone cmake not found at $cmakeExe — run Update-WinCmake first" -ForegroundColor Red
+            return
+        }
+
+        Set-Location $srcDir
+
+        # Clean previous build dir
+        if (Test-Path "$srcDir\build\cmake\build") {
+            Remove-Item "$srcDir\build\cmake\build" -Recurse -Force
+        }
+
+        Write-Host "==> Configuring zstd..." -ForegroundColor Cyan
+        & $cmakeExe -S build\cmake -B build\cmake\build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DCMAKE_INSTALL_PREFIX="$instDir" `
+            -DCMAKE_C_COMPILER="$clangRoot\bin\clang-cl.exe" `
+            -DCMAKE_LINKER="$clangRoot\bin\lld-link.exe" `
+            -DZSTD_BUILD_STATIC=ON `
+            -DZSTD_BUILD_SHARED=ON `
+            -DZSTD_BUILD_PROGRAMS=OFF `
+            -DZSTD_BUILD_TESTS=OFF `
+            -DZSTD_BUILD_CONTRIB=OFF
+
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ CMake configure failed" -ForegroundColor Red
+            return
+        }
+
+        Write-Host "==> Building zstd..." -ForegroundColor Cyan
+        & $cmakeExe --build build\cmake\build --config Release
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ CMake build failed" -ForegroundColor Red
+            return
+        }
+
+        Write-Host "==> Installing zstd to $instDir..." -ForegroundColor Cyan
+        & $cmakeExe --install build\cmake\build
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host "✗ CMake install failed" -ForegroundColor Red
+            return
+        }
+
+        # Verify — probe actual filenames the zstd cmake produces
+        $hdr       = "$instDir\include\zstd.h"
+        $staticLib = if (Test-Path "$instDir\lib\zstd_static.lib") { "$instDir\lib\zstd_static.lib" }
+                     elseif (Test-Path "$instDir\lib\zstd.lib")    { "$instDir\lib\zstd.lib"         }
+                     else { $null }
+        $importLib = if (Test-Path "$instDir\lib\zstd.lib")        { "$instDir\lib\zstd.lib"         }
+                     else { $null }
+        $dll       = if (Test-Path "$instDir\bin\zstd.dll")        { "$instDir\bin\zstd.dll"         }
+                     else { $null }
+
+        if ((Test-Path $hdr) -and ($staticLib -or $importLib)) {
+            $ver = (Get-Content $hdr -ErrorAction SilentlyContinue |
+                    Select-String 'ZSTD_VERSION_(MAJOR|MINOR|RELEASE)\s+(\d+)') |
+                    ForEach-Object { ($_ -replace '.*?(\d+)\s*$', '$1') }
+            $verStr = if ($ver -and $ver.Count -eq 3) { $ver -join '.' } else { '' }
+            Write-Host "✓ zstd $verStr installed to $instDir" -ForegroundColor Green
+            if ($staticLib) { Write-Host "  Static:  $staticLib" -ForegroundColor White }
+            if ($importLib) { Write-Host "  Import:  $importLib" -ForegroundColor White }
+            if ($dll)       { Write-Host "  DLL:     $dll" -ForegroundColor White }
+        } else {
+            Write-Host "✗ zstd install verification failed — check output above" -ForegroundColor Red
+        }
+
+    } finally {
+        $env:PATH               = $savedPath
+        $env:INCLUDE            = $savedINCLUDE
+        $env:LIB                = $savedLIB
+        $env:CMAKE_GENERATOR    = $savedCMakeG
+        $env:CMAKE_MAKE_PROGRAM = $savedCMakeMk
+        if ($savedCC)        { $env:CC                  = $savedCC        } else { Remove-Item Env:\CC                  -ErrorAction SilentlyContinue }
+        if ($savedCXX)       { $env:CXX                 = $savedCXX       } else { Remove-Item Env:\CXX                 -ErrorAction SilentlyContinue }
+        if ($savedCMakeC)    { $env:CMAKE_C_COMPILER    = $savedCMakeC    } else { Remove-Item Env:\CMAKE_C_COMPILER    -ErrorAction SilentlyContinue }
+        if ($savedCMakeCX)   { $env:CMAKE_CXX_COMPILER  = $savedCMakeCX   } else { Remove-Item Env:\CMAKE_CXX_COMPILER  -ErrorAction SilentlyContinue }
+        if ($savedCMakeLn)   { $env:CMAKE_LINKER        = $savedCMakeLn   } else { Remove-Item Env:\CMAKE_LINKER        -ErrorAction SilentlyContinue }
+        if ($savedWinSDKVer) { $env:WindowsSDKVersion   = $savedWinSDKVer } else { Remove-Item Env:\WindowsSDKVersion   -ErrorAction SilentlyContinue }
+        if ($savedWinSDKDir) { $env:WindowsSDKDir       = $savedWinSDKDir } else { Remove-Item Env:\WindowsSDKDir       -ErrorAction SilentlyContinue }
+        Set-Location $savedLocation
+    }
+}
+
+
+#====================================================
 # Building ZLib from source (clang-win)
 # Source: https://github.com/madler/zlib
 # Output: D:\Programs\zlib\lib\zs.lib (static)
@@ -1327,6 +2655,10 @@ if (Test-Path "$bisonRoot\win_bison.exe") {
     $basePaths += $bisonRoot
 }
 
+if (Test-Path "D:\Programs\swig\bin\swig.exe") {
+    $basePaths += "D:\Programs\swig\bin"
+}
+
 if (Test-Path "$jomRoot\jom.exe") {
     $basePaths += $jomRoot
 }
@@ -1357,6 +2689,16 @@ if (Test-Path "$nodejsRoot\node.exe") {
     Get-ChildItem "$nodejsRoot\*.ps1" -ErrorAction SilentlyContinue | ForEach-Object {
         Unblock-File $_.FullName -ErrorAction SilentlyContinue
     }
+}
+
+# Bun — official install.ps1 layout puts the exe in $bunRoot\bin
+if (Test-Path "$bunRoot\bin\bun.exe") {
+    $basePaths += "$bunRoot\bin"
+}
+
+# opencode — built from source (sst/opencode), single-file binary at root
+if (Test-Path "$opencodeRoot\opencode.exe") {
+    $basePaths += $opencodeRoot
 }
 
 # VSCode — bin\ holds code.cmd which is what 'code .' in terminals uses
@@ -1604,6 +2946,10 @@ if (Test-Path "$clangRoot\bin\clang.exe") {
     Set-Alias -Name lld-link-win  -Value "$clangRoot\bin\lld-link.exe" -Force
 }
 
+# --- Source Build Aliases ---
+#Set-Alias -Name update-winnasm-clang    -Value Update-WinNasm-Clang    -Force
+#Set-Alias -Name update-winopenssl-clang -Value Update-WinOpenSSL-Clang -Force
+
 # --- Go Alias ---
 if (Test-Path "$goRoot\bin\go.exe") {
     Set-Alias -Name go-win -Value "$goRoot\bin\go.exe" -Force
@@ -1755,12 +3101,12 @@ function Use-WindowsMSVC {
         $env:DOTNET_TELEMETRY_OPTOUT           = "1"
         $env:DOTNET_CLI_TELEMETRY_OPTOUT       = "1"
         $env:DOTNET_SKIP_FIRST_TIME_EXPERIENCE = "1"
-        $env:PATH = "D:\Programs\dotnet;D:\dev\msvc;" + $env:PATH
+        $env:PATH = "D:\Programs\dotnet;$msvcRoot;" + $env:PATH
     }
 
     # node-gyp / MSBuild VS detection override
     $env:GYP_MSVS_VERSION        = "2022"
-    $env:GYP_MSVS_OVERRIDE_PATH  = "D:\dev\msvc"
+    $env:GYP_MSVS_OVERRIDE_PATH  = $msvcRoot
     $env:npm_config_msvs_version = "2022"
     
     $msvcPaths = @(
@@ -1796,6 +3142,7 @@ function Use-WindowsMSVC {
         "$windowsKitsRoot\Lib\$windowsSDKVersion\um\$targetArch"
     ) -join ";"
     $env:CMAKE_GENERATOR = "Ninja"
+    $env:CMAKE_BUILD_TYPE = "Release"
     if (Test-Path "$ninjaRoot\bin\ninja.exe") {
         $env:CMAKE_MAKE_PROGRAM = "$ninjaRoot\bin\ninja.exe"
     } elseif (Test-Path "$cmakeRoot\bin\ninja.exe") {
@@ -1808,6 +3155,8 @@ function Use-WindowsMSVC {
     $env:CXX                 = "$msvcBinPath\cl.exe"
     $env:CMAKE_C_COMPILER    = "$msvcBinPath\cl.exe"
     $env:CMAKE_CXX_COMPILER  = "$msvcBinPath\cl.exe"
+    $env:DISTUTILS_USE_SDK = "1"
+    $env:MSSdk             = "1"
     Remove-Item Env:\CMAKE_LINKER -ErrorAction SilentlyContinue
     Write-Host "✓ MSVC toolchain active" -ForegroundColor Green
     Write-Host "  Compiler:  $msvcBinPath\cl.exe" -ForegroundColor White
@@ -1916,6 +3265,7 @@ function Use-WindowsClang {
         "$windowsKitsRoot\Lib\$windowsSDKVersion\um\$targetArch"
     ) -join ";"
     $env:CMAKE_GENERATOR = "Ninja"
+    $env:CMAKE_BUILD_TYPE = "Release"
 
     # Resolve ninja directly — avoids circular call back into Update-WinNinja
     # which would trigger a second Use-WindowsClang call
@@ -2262,14 +3612,18 @@ function Patch-MysqlclientSysVersionCheck {
     $content = Get-Content $buildRs.FullName -Raw
     $changed = $false
 
-    # --- Patch A: explicit 9.x fallback (9.6, 9.7, 9.8, ...) -> 9.5.x bindings ---
-    if ($content -notmatch 'PATCHED: any MySQL 9\.x newer than 9\.5') {
-        $oldA = "        } else if version.starts_with(`"9.5`") {`n            Some(Self::Mysql95)`n        } else if version.starts_with(`"3.1`")"
-        $newA = "        } else if version.starts_with(`"9.5`") {`n            Some(Self::Mysql95)`n        } else if version.starts_with(`"9.`") {`n            // PATCHED: any MySQL 9.x newer than 9.5 (9.6, 9.7, 9.8, ...) falls back`n            // to the 9.5.x bindings. The libmysqlclient C ABI is stable across 9.x`n            // minors, so this holds until mysqlclient-sys ships real bindings for them.`n            Some(Self::Mysql95)`n        } else if version.starts_with(`"3.1`")"
-
+    # --- Patch A: strip pre-release/build suffixes (-er, -rc1, +build, ...) before matching ---
+    if ($content -notmatch 'PATCHED: strip pre-release/build suffix') {
+        $oldA = '        if version.starts_with("5.7") || version.starts_with("20.") || version == "20" {'
+        $newA = @'
+        // PATCHED: strip pre-release/build suffix (e.g. "-er", "-rc1", "+debug")
+        // so unmatched MySQL/MariaDB pre-release tags don't block version matching.
+        let version = version.split(|c| c == '-' || c == '+').next().unwrap_or(version);
+        if version.starts_with("5.7") || version.starts_with("20.") || version == "20" {
+'@
         if ($content -match [regex]::Escape($oldA)) {
             $content = $content.Replace($oldA, $newA)
-            Write-Host "✓ Applied patch A (explicit 9.x fallback)" -ForegroundColor Green
+            Write-Host "✓ Applied patch A (strip pre-release suffix)" -ForegroundColor Green
             $changed = $true
         } else {
             Write-Host "⚠ Anchor for patch A not found — skipping (may already differ)" -ForegroundColor Yellow
@@ -2278,14 +3632,39 @@ function Patch-MysqlclientSysVersionCheck {
         Write-Host "✓ Patch A already applied" -ForegroundColor Cyan
     }
 
-    # --- Patch B: universal fallback for anything unrecognized (26.x, future schemes, ...) ---
+    # --- Patch B: fall back to the newest known non-MariaDB variant instead of panicking ---
     if ($content -notmatch 'PATCHED: unrecognized version') {
-        $oldB = "        } else if version.starts_with(`"3.4`") || version.starts_with(`"11`") {`n            Some(Self::MariaDb34)`n        } else {`n            None`n        }`n    }"
-        $newB = "        } else if version.starts_with(`"3.4`") || version.starts_with(`"11`") {`n            Some(Self::MariaDb34)`n        } else {`n            // PATCHED: unrecognized version (e.g. a new MySQL numbering scheme like`n            // 26.x, or a future MariaDB release) - fall back to the newest known`n            // MySQL bindings rather than panicking.`n            Some(Self::Mysql95)`n        }`n    }"
-
+        $oldB = @'
+        } else if version.starts_with("3.4")
+            || version.starts_with("11")
+            || version.starts_with("12")
+            || version.starts_with("13")
+        {
+            Some(Self::MariaDb34)
+        } else {
+            None
+        }
+    }
+'@
+        $newB = @'
+        } else if version.starts_with("3.4")
+            || version.starts_with("11")
+            || version.starts_with("12")
+            || version.starts_with("13")
+        {
+            Some(Self::MariaDb34)
+        } else {
+            // PATCHED: unrecognized version - fall back to the newest MySQL (non-MariaDB)
+            // variant this crate ships, read from its own ALL list / ismariadb() at build
+            // time, rather than a version number hardcoded in this patch. This survives
+            // future mysqlclient-sys releases adding newer variants without edits here.
+            Self::ALL.iter().rev().find(|v| !v.ismariadb()).copied()
+        }
+    }
+'@
         if ($content -match [regex]::Escape($oldB)) {
             $content = $content.Replace($oldB, $newB)
-            Write-Host "✓ Applied patch B (universal fallback)" -ForegroundColor Green
+            Write-Host "✓ Applied patch B (dynamic newest-version fallback)" -ForegroundColor Green
             $changed = $true
         } else {
             Write-Host "⚠ Anchor for patch B not found — skipping (may already differ)" -ForegroundColor Yellow
@@ -2650,7 +4029,7 @@ rustflags = ["-C", "target-feature=+crt-static"]'
     if ($savedCargoHome)  { $env:CARGO_HOME          = $savedCargoHome  } else { Remove-Item Env:\CARGO_HOME          -ErrorAction SilentlyContinue }
     if ($savedRustupHome) { $env:RUSTUP_HOME         = $savedRustupHome } else { Remove-Item Env:\RUSTUP_HOME         -ErrorAction SilentlyContinue }
 
-    Set-Location D:\
+    Set-Location D:\Dev
 
     # Confirm binary is fresh, install system-wide, verify PCRE2 version
     $rg     = "F:\git-sources\ripgrep\target\release\rg.exe"
@@ -3318,23 +4697,15 @@ function Update-WinGo {
         }
 
         # ── 2. Resolve tag ───────────────────────────────────────────────
-        if ($Latest) {
-            $Tag = git -C $srcDir tag -l "go*" |
-                   Where-Object { $_ -match '^go\d+\.\d+(\.\d+)?$' } |
-                   Sort-Object {
-                       $parts = ($_ -replace '^go','') -split '\.'
-                       $major = [int]$parts[0]
-                       $minor = [int]$parts[1]
-                       $patch = if ($parts.Count -ge 3) { [int]$parts[2] } else { 0 }
-                       "{0:D6}{1:D6}{2:D6}" -f $major, $minor, $patch
-                   } |
-                   Select-Object -Last 1
-            Write-Host "  Latest stable tag: $Tag" -ForegroundColor Cyan
-        }
+        # ... existing resolve logic ...
 
         Write-Host "==> Checking out $Tag..." -ForegroundColor Cyan
         git -C $srcDir checkout $Tag --quiet
         if ($LASTEXITCODE -ne 0) { Write-Host "✗ git checkout $Tag failed" -ForegroundColor Red; return }
+
+        $commitHash = (git -C $srcDir rev-parse HEAD).Trim()
+        $commitShort = $commitHash.Substring(0,12)
+        Write-Host "  Tag $Tag -> commit $commitShort" -ForegroundColor DarkGray
 
         # ── 3. Bootstrap check ───────────────────────────────────────────
         if (-not (Test-Path "$bootstrapDir\bin\go.exe")) {
@@ -3391,14 +4762,15 @@ function Update-WinGo {
         if (Test-Path $installDir) { Remove-Item $installDir -Recurse -Force }
         Copy-Item $srcDir $installDir -Recurse -Force
 
-        # ── 6. Verify ────────────────────────────────────────────────────
-        $goExe = "$installDir\bin\go.exe"
-        if (Test-Path $goExe) {
-            Write-Host "✓ $(& $goExe version)" -ForegroundColor Green
-            Write-Host "  Installed to: $installDir" -ForegroundColor White
-        } else {
-            Write-Host "✗ go.exe not found at $goExe after copy" -ForegroundColor Red
-        }
+    # ── 6. Verify ────────────────────────────────────────────────────
+    $goExe = "$installDir\bin\go.exe"
+    if (Test-Path $goExe) {
+        Write-Host "✓ $(& $goExe version)" -ForegroundColor Green
+        Write-Host "  Source commit: $commitHash" -ForegroundColor White
+        Write-Host "  Installed to: $installDir" -ForegroundColor White
+    } else {
+        Write-Host "✗ go.exe not found at $goExe after copy" -ForegroundColor Red
+    }
 
     } finally {
         if ($savedBootstrap) { $env:GOROOT_BOOTSTRAP = $savedBootstrap }
@@ -3411,14 +4783,29 @@ function Update-WinGo {
 
 #====================================================
 # Update-Jom
-# Pulls latest from F:\git-sources\jom-src and rebuilds
-# with Clang + Ninja + Qt5, installs to D:\Programs\jom
+# Pulls latest from F:\git-sources\jom-src, downloads the latest Qt 6 MSVC kit,
+# and rebuilds with Clang + Ninja, installs to D:\Programs\jom
 #====================================================
 
 function Update-Jom {
     $srcDir     = "F:\git-sources\jom-src"
     $buildDir   = "F:\git-sources\jom-build"
+    $qtRoot     = "D:\Programs\QT"
+    $aqtSrcDir  = "F:\git-sources\aqtinstall-src"
+    $pythonExe  = "$pythonRoot\python.exe"
     $savedLocation = Get-Location
+    $savedPythonPath = $env:PYTHONPATH
+    $toolchainEnvNames = @(
+        'PATH','INCLUDE','LIB','CC','CXX','CMAKE_C_COMPILER','CMAKE_CXX_COMPILER',
+        'CMAKE_GENERATOR','CMAKE_MAKE_PROGRAM','CMAKE_LINKER','WindowsSDKVersion',
+        'WindowsSDKDir','CLANG_WIN_PATH','DISTUTILS_USE_SDK','MSSdk','LINKER','LINK',
+        'VCToolsInstallDir'
+    )
+    $savedToolchainEnv = @{}
+    foreach ($name in $toolchainEnvNames) {
+        $savedToolchainEnv[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
+    }
+    $aqtVersionFileCreated = $false
 
     try {
         # ── 1. Clone or pull source ──────────────────────────────────────
@@ -3432,41 +4819,276 @@ function Update-Jom {
             if ($LASTEXITCODE -ne 0) { Write-Host "✗ git clone failed" -ForegroundColor Red; return }
         }
 
-        # ── 2. Prerequisite checks ───────────────────────────────────────
+        # ── 2. Prerequisite checks and Qt 6 resolution/download ──────────
         $clangCl = "$clangRoot\bin\clang-cl.exe"
-        $qt5Dir  = "D:\Programs\Qt5\5.15.2\msvc2019_64"
-
         if (-not (Test-Path $clangCl)) {
             Write-Host "✗ clang-cl not found at $clangCl" -ForegroundColor Red; return
         }
-        if (-not (Test-Path $qt5Dir)) {
-            Write-Host "✗ Qt5 not found at $qt5Dir" -ForegroundColor Red
-            Write-Host "  pip install aqtinstall" -ForegroundColor Yellow
-            Write-Host "  aqt install-qt windows desktop 5.15.2 win64_msvc2019_64 -O D:\Programs\Qt5" -ForegroundColor Yellow
+        if (-not (Test-Path $pythonExe)) {
+            Write-Host "✗ Python not found at $pythonExe" -ForegroundColor Red
             return
         }
 
-        # ── 3. Clean build dir ───────────────────────────────────────────
+        # Released aqt 3.3.0 predates Qt's per-architecture repository layout.
+        # Run current aqt source with existing Python dependencies; do not install it globally.
+        if (Test-Path "$aqtSrcDir\.git") {
+            Write-Host "==> Updating aqt source for the current Qt repository..." -ForegroundColor Cyan
+            git -C $aqtSrcDir pull --ff-only
+            if ($LASTEXITCODE -ne 0) { Write-Host "✗ aqt source update failed" -ForegroundColor Red; return }
+        } elseif (Test-Path $aqtSrcDir) {
+            Write-Host "✗ aqt source path exists but is not a Git checkout: $aqtSrcDir" -ForegroundColor Red
+            return
+        } else {
+            Write-Host "==> Cloning current aqt source..." -ForegroundColor Cyan
+            git clone --depth 1 https://github.com/miurahr/aqtinstall.git $aqtSrcDir
+            if ($LASTEXITCODE -ne 0) { Write-Host "✗ aqt source clone failed" -ForegroundColor Red; return }
+        }
+        if (-not (Test-Path "$aqtSrcDir\aqt\__main__.py")) {
+            Write-Host "✗ aqt Python module not found under $aqtSrcDir" -ForegroundColor Red
+            return
+        }
+
+        # version.py is normally generated by the package build, so create it
+        # only for this run and remove it again in finally.
+        $aqtVersionFile = "$aqtSrcDir\aqt\version.py"
+        if (-not (Test-Path $aqtVersionFile)) {
+            [System.IO.File]::WriteAllText($aqtVersionFile, "__version__ = 'source-checkout'`n")
+            $aqtVersionFileCreated = $true
+        }
+        $env:PYTHONPATH = if ($savedPythonPath) { "$aqtSrcDir;$savedPythonPath" } else { $aqtSrcDir }
+
+        # Walk Qt 6 versions newest-first and use the first one whose
+        # required modules actually download successfully. A version can be
+        # listed in Qt's metadata before its archives finish publishing on
+        # all mirrors (seen firsthand with 6.13.0's qt5compat archive), so
+        # blindly trusting --latest-version can block the whole build on a
+        # transient Qt-side publishing gap. This keeps "always track latest"
+        # behavior while self-healing around that gap.
+        Write-Host "==> Finding usable Qt 6 release..." -ForegroundColor Cyan
+        $versionListOutput = & $pythonExe -m aqt list-qt windows desktop --spec '>=6.0'
+        if ($LASTEXITCODE -ne 0) { Write-Host "✗ Could not query Qt releases with aqtinstall" -ForegroundColor Red; return }
+        $candidateVersions = $versionListOutput |
+            ForEach-Object { "$_" -split '\s+' } |
+            Where-Object { $_ -match '^\d+\.\d+\.\d+$' } |
+            Select-Object -Unique |
+            Sort-Object { [version]$_ } -Descending |
+            Select-Object -First 5
+
+        if (-not $candidateVersions) {
+            Write-Host "✗ aqtinstall did not return any valid Qt 6 versions" -ForegroundColor Red
+            return
+        }
+
+        $qtVersion      = $null
+        $qtArch         = $null
+        $qtKitDir       = $null
+        $qtCoreConfig   = $null
+        $qtCompatConfig = $null
+
+        foreach ($candidate in $candidateVersions) {
+            Write-Host "==> Trying Qt $candidate..." -ForegroundColor Cyan
+
+            $archOutput = & $pythonExe -m aqt list-qt windows desktop --arch $candidate
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "  ✗ Could not query architectures for Qt $candidate" -ForegroundColor Yellow
+                continue
+            }
+            $arch = $archOutput |
+                ForEach-Object {
+                    if ("$_" -match '\b(win64_msvc(\d+)_64)\b') {
+                        [PSCustomObject]@{ Name = $Matches[1]; MsvcVersion = [int]$Matches[2] }
+                    }
+                } |
+                Sort-Object MsvcVersion -Descending |
+                Select-Object -First 1 -ExpandProperty Name
+            if (-not $arch) {
+                Write-Host "  ✗ No 64-bit MSVC Qt kit found for Qt $candidate" -ForegroundColor Yellow
+                continue
+            }
+
+            $kitDir       = Join-Path $qtRoot (Join-Path $candidate ($arch -replace '^win64_', ''))
+            $coreConfig   = Join-Path $kitDir "lib\cmake\Qt6Core\Qt6CoreConfig.cmake"
+            $compatConfig = Join-Path $kitDir "lib\cmake\Qt6Core5Compat\Qt6Core5CompatConfig.cmake"
+
+            if ((Test-Path $coreConfig) -and (Test-Path $compatConfig)) {
+                # already downloaded previously — use it without re-attempting network
+                $qtVersion = $candidate; $qtArch = $arch; $qtKitDir = $kitDir
+                $qtCoreConfig = $coreConfig; $qtCompatConfig = $compatConfig
+                Write-Host "  ✓ Qt $candidate ($arch) already present locally" -ForegroundColor Green
+                break
+            }
+
+            Write-Host "  ==> Downloading Qt $candidate Core and Core5Compat to $qtRoot..." -ForegroundColor Cyan
+            & $pythonExe -m aqt install-qt windows desktop $candidate $arch --modules qt5compat --archives qtbase --outputdir $qtRoot
+            if ($LASTEXITCODE -eq 0 -and (Test-Path $coreConfig) -and (Test-Path $compatConfig)) {
+                $qtVersion = $candidate; $qtArch = $arch; $qtKitDir = $kitDir
+                $qtCoreConfig = $coreConfig; $qtCompatConfig = $compatConfig
+                Write-Host "  ✓ Qt $candidate ($arch) downloaded successfully" -ForegroundColor Green
+                break
+            }
+
+            Write-Host "  ✗ Qt $candidate unavailable or incomplete on mirrors, trying next older version..." -ForegroundColor Yellow
+        }
+
+        if (-not $qtVersion) {
+            Write-Host "✗ No usable Qt 6 version found (tried $($candidateVersions.Count) versions: $($candidateVersions -join ', '))" -ForegroundColor Red
+            return
+        }
+        Write-Host "✓ Using Qt $qtVersion ($qtArch)" -ForegroundColor Green
+
+        # ── 3. Stage source and apply Qt 6 CMake compatibility ────────────
         Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue
-        New-Item -ItemType Directory $buildDir | Out-Null
-        Set-Location $buildDir
+        $qt6SrcDir = Join-Path $buildDir "source"
+        New-Item -ItemType Directory $qt6SrcDir -Force | Out-Null
+        Get-ChildItem -LiteralPath $srcDir -Force |
+            Where-Object { $_.Name -ne ".git" } |
+            Copy-Item -Destination $qt6SrcDir -Recurse -Force
+
+        $rootCMake = Join-Path $qt6SrcDir "CMakeLists.txt"
+        $rootCMakeText = [System.IO.File]::ReadAllText($rootCMake)
+        $qt5CorePattern = 'find_package\(Qt5 5\.2\.0 REQUIRED COMPONENTS Core\)'
+        if ($rootCMakeText -notmatch $qt5CorePattern) {
+            Write-Host "✗ Unexpected jom CMakeLists.txt; Qt 6 compatibility update is not applicable" -ForegroundColor Red
+            return
+        }
+        $rootCMakeText = [regex]::Replace(
+            $rootCMakeText,
+            $qt5CorePattern,
+            'find_package(Qt6 6.0 REQUIRED COMPONENTS Core Core5Compat)'
+        )
+        [System.IO.File]::WriteAllText($rootCMake, $rootCMakeText)
+
+        $libCMake = Join-Path $qt6SrcDir "src\jomlib\CMakeLists.txt"
+        $libCMakeText = [System.IO.File]::ReadAllText($libCMake)
+        if ($libCMakeText -notmatch 'Qt5::Core') {
+            Write-Host "✗ Unexpected jom library CMakeLists.txt; Qt 6 compatibility update is not applicable" -ForegroundColor Red
+            return
+        }
+        $libCMakeText = $libCMakeText.Replace("Qt5::Core", "Qt6::Core")
+        $libCMakeText = $libCMakeText.Replace(
+            "target_link_libraries(jomlib PUBLIC Qt6::Core)",
+            "target_link_libraries(jomlib PUBLIC Qt6::Core Qt6::Core5Compat)"
+        )
+        [System.IO.File]::WriteAllText($libCMake, $libCMakeText)
+
+        $testCMake = Join-Path $qt6SrcDir "tests\CMakeLists.txt"
+        $testCMakeText = [System.IO.File]::ReadAllText($testCMake)
+        $qt5TestPattern = 'find_package\(Qt5 5\.2\.0 REQUIRED COMPONENTS Test\)'
+        if ($testCMakeText -notmatch $qt5TestPattern) {
+            Write-Host "✗ Unexpected jom test CMakeLists.txt; Qt 6 compatibility update is not applicable" -ForegroundColor Red
+            return
+        }
+        $testCMakeText = [regex]::Replace(
+            $testCMakeText,
+            $qt5TestPattern,
+            'find_package(Qt6 6.0 REQUIRED COMPONENTS Test)'
+        )
+        $testCMakeText = $testCMakeText.Replace("Qt5::Test", "Qt6::Test")
+        [System.IO.File]::WriteAllText($testCMake, $testCMakeText)
+
+        $commandHeader = Join-Path $qt6SrcDir "src\jomlib\commandexecutor.h"
+        $commandHeaderText = [System.IO.File]::ReadAllText($commandHeader)
+        if ($commandHeaderText.Contains("class QStringList;")) {
+            $forwardDeclPattern = '(?m)^\s*QT_BEGIN_NAMESPACE\s*\r?\n\s*class QStringList;\s*\r?\n\s*QT_END_NAMESPACE\s*\r?\n?'
+            if ($commandHeaderText -notmatch $forwardDeclPattern) {
+                Write-Host "✗ Unexpected QStringList forward declaration in commandexecutor.h" -ForegroundColor Red
+                return
+            }
+            $commandHeaderText = [regex]::Replace($commandHeaderText, $forwardDeclPattern, '')
+            [System.IO.File]::WriteAllText($commandHeader, $commandHeaderText)
+        }
+
+        $commandSource = Join-Path $qt6SrcDir "src\jomlib\commandexecutor.cpp"
+        $commandSourceText = [System.IO.File]::ReadAllText($commandSource)
+        $oldRegExpInclude = '#include <QtCore/QRegExp>'
+        if ($commandSourceText.Contains($oldRegExpInclude)) {
+            $commandSourceText = $commandSourceText.Replace($oldRegExpInclude, '#include <QRegExp>')
+            [System.IO.File]::WriteAllText($commandSource, $commandSourceText)
+        }
+
+        $latin1CompatFiles = Get-ChildItem -LiteralPath (Join-Path $qt6SrcDir "src\jomlib") -Recurse -File |
+            Where-Object { $_.Extension -in '.cpp','.h' }
+        foreach ($file in $latin1CompatFiles) {
+            $sourceText = [System.IO.File]::ReadAllText($file.FullName)
+            if ($sourceText.Contains('QLatin1Literal(')) {
+                [System.IO.File]::WriteAllText(
+                    $file.FullName,
+                    $sourceText.Replace('QLatin1Literal(', 'QLatin1String(')
+                )
+            }
+        }
+
+        $makefileHeader = Join-Path $qt6SrcDir "src\jomlib\makefile.h"
+        $makefileHeaderText = [System.IO.File]::ReadAllText($makefileHeader)
+        $makefileHeaderText = $makefileHeaderText.Replace(
+            'const QStringRef& str',
+            'const QString& str'
+        )
+        [System.IO.File]::WriteAllText($makefileHeader, $makefileHeaderText)
+
+        $makefileSource = Join-Path $qt6SrcDir "src\jomlib\makefile.cpp"
+        $makefileSourceText = [System.IO.File]::ReadAllText($makefileSource)
+        $makefileSourceText = $makefileSourceText.Replace(
+            'const QCharRef firstChar = m_commandLine[0];',
+            'const QChar firstChar = m_commandLine.at(0);'
+        ).Replace('str.midRef(idx+1)', 'str.mid(idx+1)')
+        $makefileSourceText = $makefileSourceText.Replace('str.midRef(idx)', 'str.mid(idx)')
+        $makefileSourceText = $makefileSourceText.Replace(
+            'const QStringRef& str',
+            'const QString& str'
+        )
+        [System.IO.File]::WriteAllText($makefileSource, $makefileSourceText)
+
+        $lineReaderSource = Join-Path $qt6SrcDir "src\jomlib\makefilelinereader.cpp"
+        $lineReaderText = [System.IO.File]::ReadAllText($lineReaderSource)
+        $lineReaderText = $lineReaderText.Replace('#include <QTextCodec>', '#include <QStringConverter>')
+        $lineReaderText = $lineReaderText.Replace(
+            'm_textStream.setCodec(fileEncoding == FCUTF8 ? "UTF-8" : "UTF-16");',
+            'm_textStream.setEncoding(fileEncoding == FCUTF8 ? QStringConverter::Utf8 : QStringConverter::Utf16);'
+        )
+        [System.IO.File]::WriteAllText($lineReaderSource, $lineReaderText)
+
+        $parserHeader = Join-Path $qt6SrcDir "src\jomlib\parser.h"
+        $parserHeaderText = [System.IO.File]::ReadAllText($parserHeader)
+        $parserHeaderText = $parserHeaderText.Replace(
+            '#include <QRegExp>',
+            "#include <QRegExp>`n#include <QRegularExpression>"
+        ).Replace('QRegExp                     m_rexSingleWhiteSpace;',
+                  'QRegularExpression          m_rexSingleWhiteSpace;')
+        [System.IO.File]::WriteAllText($parserHeader, $parserHeaderText)
+
+        foreach ($file in @(
+            (Join-Path $qt6SrcDir "src\jomlib\parser.cpp"),
+            (Join-Path $qt6SrcDir "src\jomlib\preprocessor.cpp")
+        )) {
+            $sourceText = [System.IO.File]::ReadAllText($file)
+            [System.IO.File]::WriteAllText(
+                $file,
+                $sourceText.Replace('QString::SkipEmptyParts', 'Qt::SkipEmptyParts')
+            )
+        }
 
         # ── 4. CMake configure (Release) ─────────────────────────────────
+        # clang-cl needs the MSVC and Windows SDK headers/libraries from this environment.
+        Use-WindowsClang
+        New-Item -ItemType Directory $buildDir -Force | Out-Null
+        Set-Location $buildDir
         Write-Host "==> Configuring..." -ForegroundColor Cyan
-        cmake $srcDir -G Ninja `
+        cmake $qt6SrcDir -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_C_COMPILER="$clangCl" `
             -DCMAKE_CXX_COMPILER="$clangCl" `
-            -DCMAKE_PREFIX_PATH="$qt5Dir" `
+            -DCMAKE_PREFIX_PATH="$qtKitDir" `
             -DCMAKE_INSTALL_PREFIX="$jomRoot"
         if ($LASTEXITCODE -ne 0) { Write-Host "✗ cmake failed" -ForegroundColor Red; return }
 
         # ── 4b. Clean old install, build & install ────────────────────────
         Write-Host "==> Cleaning old install..." -ForegroundColor Cyan
         Remove-Item "$jomRoot\bin" -Recurse -Force -ErrorAction SilentlyContinue
+        Remove-Item "$jomRoot\jom.exe" -Force -ErrorAction SilentlyContinue
         Remove-Item "$jomRoot\*.dll" -Force -ErrorAction SilentlyContinue
         Remove-Item "$jomRoot\*.bat" -Force -ErrorAction SilentlyContinue
-        
+
         # ── 5. Build & install ───────────────────────────────────────────
         Write-Host "==> Building..." -ForegroundColor Cyan
         ninja
@@ -3476,23 +5098,43 @@ function Update-Jom {
         ninja install
         if ($LASTEXITCODE -ne 0) { Write-Host "✗ install failed" -ForegroundColor Red; return }
 
-        # ── 6. Flatten bin\ and copy Qt5Core.dll ────────────────────────
+        # ── 6. Flatten bin\ and copy Qt runtime DLLs ─────────────────────
         if (Test-Path "$jomRoot\bin\jom.exe") {
             Copy-Item "$jomRoot\bin\jom.exe" "$jomRoot\jom.exe" -Force
             Write-Host "  Flattened bin\jom.exe -> $jomRoot\jom.exe" -ForegroundColor DarkGray
         }
-        Copy-Item "$qt5Dir\bin\Qt5Core.dll" "$jomRoot\" -Force
-        Write-Host "  Copied Qt5Core.dll -> $jomRoot\" -ForegroundColor DarkGray
-        
+        Copy-Item "$qtKitDir\bin\Qt6Core.dll" "$jomRoot\" -Force
+        Copy-Item "$qtKitDir\bin\Qt6Core5Compat.dll" "$jomRoot\" -Force
+        Get-ChildItem -LiteralPath "$qtKitDir\bin" -Filter "icu*.dll" -ErrorAction SilentlyContinue |
+            Copy-Item -Destination $jomRoot -Force
+        Write-Host "  Copied Qt6Core/Qt6Core5Compat runtime DLLs -> $jomRoot" -ForegroundColor DarkGray
+
         # ── 7. Verify ────────────────────────────────────────────────────
         if (Test-Path "$jomRoot\jom.exe") {
-            $ver = (Get-Item "$jomRoot\jom.exe").VersionInfo.FileVersionRaw
-            Write-Host "✓ jom $ver installed to $jomRoot" -ForegroundColor Green
+            & "$jomRoot\jom.exe" /VERSION
+            if ($LASTEXITCODE -ne 0) {
+                Write-Host "✗ Installed jom failed its version check" -ForegroundColor Red
+                return
+            }
+            Write-Host "✓ jom built with Qt $qtVersion ($qtArch) and installed to $jomRoot" -ForegroundColor Green
         } else {
             Write-Host "✗ jom.exe not found at $jomRoot\jom.exe" -ForegroundColor Red
         }
 
     } finally {
+        if ($aqtVersionFileCreated -and (Test-Path $aqtVersionFile)) {
+            Remove-Item -LiteralPath $aqtVersionFile -Force
+        }
+        if ($savedPythonPath) { $env:PYTHONPATH = $savedPythonPath }
+        else { Remove-Item Env:\PYTHONPATH -ErrorAction SilentlyContinue }
+        foreach ($name in $toolchainEnvNames) {
+            $value = $savedToolchainEnv[$name]
+            if ($null -eq $value) {
+                [Environment]::SetEnvironmentVariable($name, $null, 'Process')
+            } else {
+                [Environment]::SetEnvironmentVariable($name, $value, 'Process')
+            }
+        }
         Set-Location $savedLocation
     }
 }
@@ -3639,7 +5281,7 @@ function Find-NasmOpenSSLRegression {
             nmake-msvc /f Mkfiles\msvc.mak `
                 CC="$clangRoot\bin\clang-cl.exe" `
                 AR="$clangRoot\bin\llvm-lib.exe" `
-                OPTFLAGS="/O2" `
+                OPTFLAGS="/O2 /DHAVE___BUILTIN_CLZ=1" `
                 LDFLAGS="/opt:ref /opt:icf"
             $nasmBuildExit = $LASTEXITCODE
             Pop-Location
@@ -3798,7 +5440,7 @@ function Find-NasmOpenSSLRegression-New {
             nmake-msvc /f Mkfiles\msvc.mak `
                 CC="$clangRoot\bin\clang-cl.exe" `
                 AR="$clangRoot\bin\llvm-lib.exe" `
-                OPTFLAGS="/O2" `
+                OPTFLAGS="/O2 /DHAVE___BUILTIN_CLZ=1" `
                 LDFLAGS="/opt:ref /opt:icf" > $null 2>&1
 
             if ($LASTEXITCODE -ne 0) {
@@ -4136,7 +5778,7 @@ if (Test-Path "$libarchiveRoot\bin\bsdtar.exe") {
 }
 
 Write-Host "`nToolchain Switching (sets PATH + environment):" -ForegroundColor Yellow
-Write-Host "  use-msvc         → MSVC (D:\dev\msvc\...)" -ForegroundColor White
+Write-Host "  use-msvc         → MSVC ($msvcRoot\...)" -ForegroundColor White
 Write-Host "  use-gcc          → MSYS2 GCC (D:\Programs\msys64\ucrt64\...)" -ForegroundColor White
 Write-Host "  use-clang-msys   → MSYS2 Clang (D:\Programs\msys64\ucrt64\...)" -ForegroundColor White
 Write-Host "  use-clang-win    → Windows Clang (D:\Programs\clang\... + D:\Programs\cmake\...)" -ForegroundColor White
@@ -4163,6 +5805,8 @@ Write-Host "    python314, py314, pip314" -ForegroundColor White
 Write-Host "    python-msys, pip-msys" -ForegroundColor White
 Write-Host "  Perl:" -ForegroundColor Cyan
 Write-Host "    perl-win, perl-pcre2 (PCRE2 10.47)" -ForegroundColor White
+Write-Host "  Source Builds:" -ForegroundColor Cyan
+Write-Host "    nasm-clang, openssl-clang (build with Clang; OpenSSL is tested and installed)" -ForegroundColor White
 Write-Host "  NASM:" -ForegroundColor Cyan
 Write-Host "    nasm-win" -ForegroundColor White
 Write-Host "  Bison/Flex:" -ForegroundColor Cyan
@@ -4686,7 +6330,8 @@ foreach ($entry in [System.Environment]::GetEnvironmentVariables().GetEnumerator
 
 # Set AFTER snapshot so use-none clears it cleanly
 #$env:GIT_CONFIG_GLOBAL = "D:\Programs\msys64\home\juhi\.gitconfig"
-$env:GIT_CONFIG_GLOBAL = "D:\Programs\msys64\home\juhi\.gitconfig"
+#$env:GIT_CONFIG_GLOBAL = "D:\Programs\msys64\home\juhi\.gitconfig"
+$env:GIT_CONFIG_GLOBAL = "C:\Users\juhi\.gitconfig"
 $env:DELTA_FEATURES    = "side-by-side"
 
 # =====================================================

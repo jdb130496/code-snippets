@@ -1,6 +1,6 @@
 function Watch-BuildPriority {
     param(
-        [string[]]$ProcessNames = @("cmake", "nasm", "cl", "link", "cmd", "rustc", "nmake", "perl", "jom", "python", "py", "lld-link", "clang-cl"),
+        [string[]]$ProcessNames = @("cmake", "nasm", "cl", "link", "cmd", "rustc", "nmake", "perl", "jom", "python", "py", "lld-link", "clang-cl", "pacman", "ninja", "make", "git", "bash", "bun", "node", "npm", "yarn", "pnpm", "cargo", "go", "javac", "java"),
         [int]$PollIntervalMs = 200
     )
 
